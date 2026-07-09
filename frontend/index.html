@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FRIDAY LiveKit Voice UI</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        font-family: Segoe UI, Arial, sans-serif;
+        background: linear-gradient(135deg, #07111f, #13243f);
+        color: #f4f7ff;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+      }
+      .card {
+        width: min(92vw, 760px);
+        padding: 24px;
+        border-radius: 18px;
+        background: rgba(10, 16, 28, 0.9);
+        box-shadow: 0 16px 50px rgba(0,0,0,0.35);
+        border: 1px solid rgba(255,255,255,0.08);
+      }
+      h1 { margin-top: 0; font-size: 28px; }
+      .row { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+      label { font-size: 14px; color: #9fb6dd; }
+      input, button { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #2f4b74; background: #111a2b; color: #f4f7ff; font-size: 14px; }
+      button { cursor: pointer; background: linear-gradient(135deg, #0f76ff, #3df6ff); color: #011522; font-weight: 700; border: none; }
+      button.secondary { background: linear-gradient(135deg, #5a6780, #7d8aa7); color: white; }
+      .status { margin: 14px 0; padding: 10px 12px; border-radius: 10px; background: #0b1728; border: 1px solid #244161; min-height: 20px; }
+      .log { margin-top: 10px; white-space: pre-wrap; font-family: Consolas, monospace; font-size: 12px; color: #9ff0ff; max-height: 220px; overflow: auto; }
+      .badge { display: inline-block; padding: 4px 8px; border-radius: 999px; background: #163557; color: #8bdfff; font-size: 12px; }
+      @media (max-width: 700px) { .row { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>FRIDAY LiveKit Voice UI</h1>
+      <div class="badge">Official LiveKit room audio flow</div>
+      <p>Connects to the same LiveKit room as FRIDAY, publishes your mic, and plays the agent's audio back.</p>
+      <div class="row">
+        <div>
+          <label for="room">Room</label>
+          <input id="room" value="friday" />
+        </div>
+        <div>
+          <label for="identity">Participant</label>
+          <input id="identity" value="ui-user" />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <button id="connectBtn">Connect</button>
+        </div>
+        <div>
+          <button id="disconnectBtn" class="secondary">Disconnect</button>
+        </div>
+      </div>
+      <div id="status" class="status">Idle</div>
+      <div id="log" class="log"></div>
+    </div>
+
+    <script type="module">
+      import { Room, RoomEvent } from 'https://cdn.jsdelivr.net/npm/livekit-client/+esm';
+
+      const connectBtn = document.getElementById('connectBtn');
+      const disconnectBtn = document.getElementById('disconnectBtn');
+      const roomInput = document.getElementById('room');
+      const identityInput = document.getElementById('identity');
+      const statusEl = document.getElementById('status');
+      const logEl = document.getElementById('log');
+
+      let room = null;
+
+      function log(message) {
+        const line = `[${new Date().toLocaleTimeString()}] ${message}`;
+        logEl.textContent = `${line}\n${logEl.textContent}`;
+      }
+
+      function setStatus(message) {
+        statusEl.textContent = message;
+      }
+
+      function attachRemoteAudio(track) {
+        const audioEl = track.attach();
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        document.body.appendChild(audioEl);
+        log(`Attached remote audio for ${track.name || 'agent'}`);
+      }
+
+      room = new Room();
+      room.on(RoomEvent.Connected, () => {
+        setStatus(`Connected to room ${room.name}`);
+        log('Connected to room');
+      });
+      room.on(RoomEvent.Disconnected, () => {
+        setStatus('Disconnected');
+        log('Disconnected');
+      });
+      room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+        if (track.kind === 'audio') {
+          attachRemoteAudio(track);
+        }
+      });
+      room.on(RoomEvent.LocalTrackPublished, () => {
+        log('Microphone published');
+      });
+
+      connectBtn.addEventListener('click', async () => {
+        try {
+          setStatus('Connecting...');
+          const configRes = await fetch('/api/config');
+          const config = await configRes.json();
+          const roomName = roomInput.value || 'friday';
+          const identity = identityInput.value || `ui-${Math.random().toString(36).slice(2, 8)}`;
+          const tokenRes = await fetch(`/api/token?room=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(identity)}`);
+          const tokenData = await tokenRes.json();
+          if (!tokenData.token) throw new Error(tokenData.error || 'Unable to create LiveKit token');
+
+          if (!room) {
+            room = new Room();
+            room.on(RoomEvent.Connected, () => {
+              setStatus(`Connected to room ${room.name}`);
+              log('Connected to room');
+            });
+            room.on(RoomEvent.Disconnected, () => {
+              setStatus('Disconnected');
+              log('Disconnected');
+            });
+            room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+              if (track.kind === 'audio') {
+                attachRemoteAudio(track);
+              }
+            });
+            room.on(RoomEvent.LocalTrackPublished, () => {
+              log('Microphone published');
+            });
+          }
+
+          await room.connect(config.wsUrl, tokenData.token, { autoSubscribe: true });
+          await room.localParticipant.setMicrophoneEnabled(true);
+          log('Microphone enabled');
+        } catch (error) {
+          console.error(error);
+          setStatus(`Connection error: ${error.message}`);
+          log(`Error: ${error.message}`);
+        }
+      });
+
+      disconnectBtn.addEventListener('click', async () => {
+        try {
+          if (room) {
+            await room.disconnect();
+            setStatus('Disconnected');
+            log('Disconnected by user');
+          }
+        } catch (error) {
+          console.error(error);
+          log(`Disconnect error: ${error.message}`);
+        }
+      });
+    </script>
+  </body>
+</html>
