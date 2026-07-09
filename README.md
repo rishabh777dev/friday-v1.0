@@ -16,6 +16,29 @@ FRIDAY doesn't just talk; she controls your system, automates browsers, manages 
 
 ---
 
+## ⚙️ Architecture & System Flow
+
+Below is the conceptual architecture of how the FRIDAY components interact in real-time:
+
+```mermaid
+graph TD
+    User([🗣️ User / Mic Input]) -->|Real-time Audio| UI[🎨 PyQt6 3D Particle Sphere]
+    User -->|Voice Stream| Agent[🤖 LiveKit Voice Agent]
+    
+    UI -->|Frequency Analysis| Visuals[✨ Reactive Particle Animations]
+    
+    Agent <-->|Gemini Live Bidirectional API| LLM[🧠 Google Realtime Model]
+    Agent -->|Invokes Tools| Skills{🛠️ Skills & Integrations}
+    
+    Skills -->|Selenium Driver| Web[🌐 Browser Automation - Edge/Brave]
+    Skills -->|Spotify Web API| Spotify[🎵 Music Control]
+    Skills -->|PyAutoGUI / Win32| OS[🖥️ OS & Desktop Automation]
+    Skills -->|SMTP Service| Gmail[📧 Gmail Dispatcher]
+    Skills -->|OpenWeather API| Tools[🌤️ Weather & Reminders]
+```
+
+---
+
 ## 🌟 Core Features
 
 ### 1. 🎤 Real-Time Voice Interaction
@@ -48,7 +71,7 @@ FRIDAY doesn't just talk; she controls your system, automates browsers, manages 
 
 FRIDAY is configured to be more than a utility:
 *   **Classy & Sarcastic**: Responds with wit, occasional tease, and absolute competence.
-*   **Personalized**: Addresses you as **"sir"**, **"Rishi"**, or **"Rishabh"**.
+*   **Personalized**: Addresses you as **"sir"** with custom name configurations.
 *   **Multi-Domain Expert**: Tailors advice for programming, technology, health, finance, philosophy, and fashion.
 
 ---
@@ -101,7 +124,7 @@ Create a file named `.env` in the root directory. Paste and fill in your keys:
 GOOGLE_API_KEY=your_gemini_api_key_here
 
 # Gmail Configuration (Required for Email actions)
-GMAIL_USER=your_email@gmail.com
+GMAIL_USER=your-email@example.com
 GMAIL_APP_PASSWORD=your_gmail_app_password
 
 # Spotify API Configuration (Optional)
@@ -119,7 +142,7 @@ SPOTIFY_REDIRECT_URI=http://localhost:8080/callback
 Create or modify [prompts/user_data.txt](file:///D:/Friday_v1/prompts/user_data.txt) to define quick email recipients:
 ```txt
 # Emails
-spidy: rispidy108@gmail.com
+contact_alias: contact-email@example.com
 ```
 
 ---
@@ -171,7 +194,7 @@ python launcher.py --agent        # Run Agent only
     *   *"Open my Downloads folder."*
 *   **Productivity**:
     *   *"Remind me to take a water break in 30 minutes."*
-    *   *"Send an email to spidy saying I'll be late for the meeting."*
+    *   *"Send an email to contact_alias saying I'll be late for the meeting."*
     *   *"What's the weather like in New York?"*
 
 ---
@@ -210,6 +233,7 @@ python test_edge_simple.py
 
 This is a personal assistant project. Feel free to fork, customize the personality prompts, and add your own custom skills!
 
-*   **Author**: Rishabh (Rishi)
 *   **Inspiration**: Marvel's Iron Man (FRIDAY)
 *   **License**: [MIT License](LICENSE)
+*   **GitHub Repository**: [friday-v1.0](https://github.com/rishabh777dev/friday-v1.0)
+

@@ -1,3 +1,5 @@
 # Emails
-
-spidy : rispidy108@gmail.com
+# Add your contacts below in the format 'alias: email'
+# Example:
+# friend: friend@example.com
+# colleague: colleague@example.com
