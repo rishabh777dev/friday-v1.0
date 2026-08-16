@@ -1,7 +1,6 @@
 # Core LiveKit dependencies
-livekit-agents
-livekit-plugins
-livekit-plugins-google
+livekit-agents>=1.6.10
+livekit-plugins-google>=1.6.9
 livekit-plugins-noise-cancellation
 google-cloud-speech
 
@@ -15,17 +14,18 @@ numpy>=1.20.0
 # System automation and control
 pyautogui
 pygetwindow
-pywin32  # Windows-specific window management
-plyer  # Desktop notifications for reminders
+pywin32
+plyer
+pyperclip
+Pillow
+mss
 
 # File and folder operations
 fuzzywuzzy
-python-Levenshtein  # Required for fuzzywuzzy performance
+python-Levenshtein
 
 # Web and network
 requests
-selenium>=4.15.0
-webdriver-manager>=4.0.0
 websockets>=12.0
 
 # Search and AI tools
@@ -35,7 +35,5 @@ langchain_community
 # Spotify integration
 spotipy>=2.23.0
 
-# Audio monitoring for UI (optional but recommended)
-sounddevice  # Preferred for audio monitoring
-# Alternative: pyaudio (if sounddevice doesn't work)
-# pyaudio
+# Audio monitoring for UI
+sounddevice

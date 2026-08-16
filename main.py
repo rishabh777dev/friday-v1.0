@@ -1,50 +1,118 @@
-import asyncio
-import subprocess
+import os
 import sys
-from multiprocessing import Process, Queue
+import subprocess
+import threading
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+CYAN = "\033[96m"
+GREEN = "\033[92m"
+MAGENTA = "\033[95m"
+YELLOW = "\033[93m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
 def run_script(script_path, args=None):
-    """Helper to run a Python script."""
     cmd = [sys.executable, str(script_path)]
     if args:
         cmd.extend(args)
+    subprocess.run(cmd)
+
+def launch_full_system(pipeline: str = "livekit"):
+    """Launches the Floating Dynamic Island UI and runs the Voice Engine in the foreground."""
+    print(f"\n{GREEN}{BOLD}🚀 Starting FRIDAY Full System (Voice Engine + Official Thinking Orb Desktop UI)...{RESET}\n")
+    
+    agent_script = (Path(__file__).parent / "core" / "agent.py") if pipeline == "livekit" else (Path(__file__).parent / "pipelines" / "google_adk" / "agent.py")
+    electron_pkg = Path(__file__).parent / "electron_app" / "package.json"
+
+    # 1. Launch Electron desktop app using official thinking-orbs npm package
+    if electron_pkg.exists():
+        ui_proc = subprocess.Popen(["npm", "start", "--prefix", "electron_app"], shell=True)
+    else:
+        ui_script = Path(__file__).parent / "run_ui.py"
+        ui_proc = subprocess.Popen([sys.executable, str(ui_script)])
+
     try:
-        # Use subprocess.run for simplicity, but for long-running processes,
-        # Popen might be better if you need to manage them.
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError as e:
-        print(f"Error running {script_path}: {e}")
-    except FileNotFoundError:
-        print(f"Error: Script not found at {script_path}")
+        # 2. Run Voice Agent on main interactive foreground terminal
+        mode = "dev" if "--dev" in sys.argv or "-dev" in sys.argv else "console"
+        args = [mode] if pipeline == "livekit" else []
+        run_script(agent_script, args)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            ui_proc.terminate()
+        except Exception:
+            pass
 
-def launch_agent():
-    """Launches the LiveKit agent."""
+def launch_livekit_pipeline(mode: str = "console"):
+    """Launches the LiveKit WebRTC Voice Pipeline (core/agent.py)."""
     agent_path = Path(__file__).parent / "core" / "agent.py"
-    print("🚀 Launching FRIDAY Agent...")
-    # LiveKit agents CLI requires a command: 'dev' for development mode
-    run_script(agent_path, args=["dev"])
+    print(f"\n{CYAN}{BOLD}🚀 Launching FRIDAY with LiveKit WebRTC Engine ({mode} mode)...{RESET}\n")
+    run_script(agent_path, [mode])
 
-def launch_ui():
-    """Launches the PyQt6 UI."""
-    ui_path = Path(__file__).parent / "gui.py"
-    print("🎨 Launching FRIDAY Interface...")
-    run_script(ui_path)
+def launch_google_adk_pipeline():
+    """Launches the Google ADK Native Voice Pipeline (pipelines/google_adk/agent.py)."""
+    adk_path = Path(__file__).parent / "pipelines" / "google_adk" / "agent.py"
+    print(f"\n{GREEN}{BOLD}🚀 Launching FRIDAY with Google ADK Native Voice Engine...{RESET}\n")
+    run_script(adk_path)
+
+def launch_ui_only():
+    """Launches only the Dynamic Island UI using official Electron app."""
+    electron_pkg = Path(__file__).parent / "electron_app" / "package.json"
+    print(f"\n{MAGENTA}{BOLD}🎨 Launching Official Thinking Orb Dynamic Island under camera...{RESET}\n")
+    if electron_pkg.exists():
+        subprocess.run(["npm", "start", "--prefix", "electron_app"], shell=True)
+    else:
+        ui_path = Path(__file__).parent / "run_ui.py"
+        run_script(ui_path)
+
+def print_banner():
+    print(f"""
+{CYAN}{BOLD}=======================================================
+           ✨ FRIDAY v2.0 AI COMPANION ✨
+======================================================={RESET}
+Choose your launch mode:
+
+  {GREEN}{BOLD}[1] Full System (Voice Agent + Floating Thinking Orb UI){RESET}
+  {CYAN}{BOLD}[2] LiveKit Voice Agent Only{RESET} (Terminal Console)
+  {MAGENTA}{BOLD}[3] Google ADK Voice Agent Only{RESET}
+  {YELLOW}[4] Floating Thinking Orb UI Only{RESET}
+  [5] Exit
+""")
 
 if __name__ == "__main__":
-    print("Starting FRIDAY...")
+    args = [a.lower() for a in sys.argv[1:]]
 
-    # Using multiprocessing to run both in parallel
-    agent_process = Process(target=launch_agent)
-    ui_process = Process(target=launch_ui)
-
-    agent_process.start()
-    ui_process.start()
-
-    # Wait for both processes to complete
-    # In a real app, you might have a more sophisticated way
-    # to manage the lifecycle of these processes.
-    agent_process.join()
-    ui_process.join()
-
-    print("FRIDAY has shut down.")
+    if "ui" in args or "--ui" in args or "-ui" in args:
+        launch_ui_only()
+    elif "adk" in args or "--adk" in args or "-adk" in args:
+        launch_google_adk_pipeline()
+    elif "livekit" in args or "--livekit" in args or "-livekit" in args or "console" in args:
+        mode = "console" if "console" in args else "dev"
+        launch_livekit_pipeline(mode)
+    elif "full" in args or "--full" in args or "-full" in args:
+        launch_full_system("livekit")
+    else:
+        # Interactive selector
+        print_banner()
+        try:
+            choice = input(f"{BOLD}Select Option [1-5] (Default: 1): {RESET}").strip()
+            if choice == "2":
+                launch_livekit_pipeline("console")
+            elif choice == "3":
+                launch_google_adk_pipeline()
+            elif choice == "4":
+                launch_ui_only()
+            elif choice == "5":
+                print("Exiting.")
+                sys.exit(0)
+            else:
+                launch_full_system("livekit")
+        except KeyboardInterrupt:
+            print("\nExiting.")
+            sys.exit(0)

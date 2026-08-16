@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FRIDAY Dynamic Island</title>
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="pywebview-drag-region">
+  <div id="island-container" class="island-collapsed">
+    
+    <!-- Left: Status Chip / Tool Badge -->
+    <div id="status-badge" class="badge">
+      <span id="badge-dot" class="dot idle"></span>
+      <span id="badge-text">FRIDAY</span>
+    </div>
+
+    <!-- Center: Jakub Antalik Thinking Orb Canvas -->
+    <div id="orb-wrapper" class="orb-container">
+      <canvas id="orb-canvas" width="128" height="128"></canvas>
+    </div>
+
+    <!-- Right: Real-time Audio Wave Visualizer & Quick Action -->
+    <div id="audio-visualizer" class="audio-bars">
+      <span class="bar bar-1"></span>
+      <span class="bar bar-2"></span>
+      <span class="bar bar-3"></span>
+      <span class="bar bar-4"></span>
+    </div>
+
+    <!-- Expanded Drawer: Live Transcript & Tool Execution Details -->
+    <div id="drawer" class="drawer hidden">
+      <div id="live-transcript" class="transcript-text">
+        Ready for your command, Sir...
+      </div>
+      <div id="tool-chip" class="tool-chip hidden">
+        <span class="tool-icon">⚡</span>
+        <span id="tool-name">Running task...</span>
+      </div>
+    </div>
+
+  </div>
+
+  <script src="orb_engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

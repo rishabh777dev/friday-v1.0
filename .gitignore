@@ -166,5 +166,16 @@ credentials.json
 .spotify_cache
 config/spotify_config.json
 data/*.json
+data/*.db
+data/*.sqlite
+data/*.sqlite3
 data/client_secret_*.json
 !data/__init__.py
+
+# Node / Electron
+node_modules/
+electron_app/node_modules/
+electron_app/dist/
+
+# External repos
+ultron/

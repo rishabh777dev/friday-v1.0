@@ -1,178 +1,141 @@
-# friday/skills/system_control/open_app.py
 import os
 import sys
+import time
 import asyncio
-import subprocess
 import logging
-from typing import Optional
-
-# LiveKit tool decorator
+import win32api
+import win32con
+import win32clipboard
+import win32gui
 from livekit.agents import function_tool, RunContext
 
-# Optional Windows/window helpers
-try:
-    import pygetwindow as gw  # Window focusing
-except Exception:
-    gw = None
-
-try:
-    import win32gui, win32con  # Closing windows
-except Exception:
-    win32gui = None
-    win32con = None
-
-# Optional keyboard fallback (Win key search)
-try:
-    import pyautogui
-except Exception:
-    pyautogui = None
-
-logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
-IS_WINDOWS = os.name == "nt"
+def human_windows_launch(query: str) -> str:
+    """
+    Simulates a human opening any application on Windows:
+    1. Taps Windows Key (Win)
+    2. Types query into Start Menu search
+    3. Presses Enter to launch top result
+    """
+    clean_q = query.strip()
+    if not clean_q:
+        return "Please specify which application to open."
 
-# Friendly names → commands/targets
-# add/update paths for your machine as needed
-APP_MAPPINGS = {
-    "notepad": "notepad",
-    "calculator": "calc",
-    "cmd": "cmd",
-    "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    # "brave": r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-    # "edge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    # common protocols / shortcuts
-    "spotify": "spotify:",                 # opens the installed Spotify app
-    "youtube": "youtube:",      # opens default browser
-    "whatsapp": "whatsapp:",               # if WhatsApp desktop installed via Store
-    "settings": "ms-settings:",
-    "edge": "personal-2 edge:",
-    "brave": "brave:",
-    # Windows Settings
-}
+    # 1. Tap Windows Key
+    win32api.keybd_event(win32con.VK_LWIN, 0, 0, 0)
+    time.sleep(0.02)
+    win32api.keybd_event(win32con.VK_LWIN, 0, win32con.KEYEVENTF_KEYUP, 0)
 
-async def _focus_window(title_keyword: str, retries: int = 8, delay: float = 0.5) -> bool:
-    """Try to focus a window whose title contains `title_keyword`."""
-    if not gw:
-        return False
-    title_keyword = title_keyword.lower().strip()
-    for _ in range(retries):
-        await asyncio.sleep(delay)
+    # 2. Short pause for Start Menu search bar to appear
+    time.sleep(0.12)
+
+    # 3. Paste query directly into Windows Start search (instant < 2ms)
+    pasted = False
+    old_clipboard = None
+    try:
+        win32clipboard.OpenClipboard()
         try:
-            for w in gw.getAllWindows():
-                if title_keyword and title_keyword in w.title.lower():
-                    if w.isMinimized:
-                        w.restore()
-                    w.activate()
-                    return True
+            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
+                old_clipboard = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
         except Exception:
             pass
-    return False
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardText(clean_q, win32clipboard.CF_UNICODETEXT)
+        win32clipboard.CloseClipboard()
 
-async def _open_with_shell(target: str) -> None:
-    """Use the native OS to open something (exe/protocol/url)."""
-    if IS_WINDOWS:
-        # Using cmd's built-in `start` is most reliable for exe/url/protocol
-        cmd = f'cmd.exe /c start "" "{target}"'
-        await asyncio.create_subprocess_shell(cmd)
-    elif sys.platform == "darwin":
-        await asyncio.create_subprocess_exec("open", target)
-    else:
-        await asyncio.create_subprocess_exec("xdg-open", target)
+        # Send Ctrl+V
+        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+        win32api.keybd_event(ord('V'), 0, 0, 0)
+        time.sleep(0.02)
+        win32api.keybd_event(ord('V'), 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+        pasted = True
+    except Exception as e:
+        log.debug(f"Clipboard paste fallback: {e}")
 
-async def _open_via_search(query: str) -> None:
-    """Fallback: press Win, type, Enter (needs pyautogui & a focused desktop)."""
-    if not (IS_WINDOWS and pyautogui):
-        return
-    # small pauses to be safe
-    pyautogui.press("win")
-    await asyncio.sleep(0.25)
-    pyautogui.typewrite(query)
-    await asyncio.sleep(0.25)
-    pyautogui.press("enter")
+    if not pasted:
+        # Fallback to direct key typing
+        try:
+            import pyautogui
+            pyautogui.write(clean_q, interval=0.01)
+        except Exception:
+            pass
+
+    # 4. Short pause for Windows to select the top match
+    time.sleep(0.25)
+
+    # 5. Press Enter to launch
+    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
+    time.sleep(0.02)
+    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    
+    if pasted and old_clipboard is not None:
+        try:
+            time.sleep(0.1)
+            win32clipboard.OpenClipboard()
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardText(old_clipboard, win32clipboard.CF_UNICODETEXT)
+            win32clipboard.CloseClipboard()
+        except Exception as e:
+            log.debug(f"Clipboard restore fallback: {e}")
+
+    return f"Opened and focused '{clean_q}' via Windows Start"
+
+def hybrid_launch(query: str) -> str:
+    from .app_launcher import launch_application_dynamically
+    
+    # Use subprocess.CREATE_NO_WINDOW flag concepts
+    # Disable handle inheritance so launched apps don't print logs into Friday's terminal
+    import ctypes
+    try:
+        HANDLE_FLAG_INHERIT = 1
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetHandleInformation(kernel32.GetStdHandle(-11), HANDLE_FLAG_INHERIT, 0)
+        kernel32.SetHandleInformation(kernel32.GetStdHandle(-12), HANDLE_FLAG_INHERIT, 0)
+    except Exception:
+        pass
+        
+    success, msg = launch_application_dynamically(query)
+    if success:
+        return msg
+        
+    return human_windows_launch(query)
 
 @function_tool()
 async def open_app(context: RunContext, app_title: str) -> str:
     """
-    Launch a desktop app or URL. Example: "open notepad", "open calculator", "open spotify".
+    Simulates a human: Taps Windows key, types the application/software name, and presses Enter.
+    Works for ANY application, tool, PWA, or software on Windows without hardcoding.
     """
-    name = (app_title or "").strip().lower()
+    name = (app_title or "").strip()
     if not name:
-        return "Please specify which app to open."
+        return "Please specify which application to open."
 
-    target = APP_MAPPINGS.get(name, None)
-
-    try:
-        launched = False
-
-        # 1) Try direct mapping
-        if target:
-            log.info(f"[open_app] trying mapped target: {target}")
-            try:
-                await _open_with_shell(target)
-                launched = True
-            except Exception as e:
-                log.warning(f"[open_app] mapping failed: {e}")
-
-        # 2) Try interpreting input as URL/protocol
-        if not launched and (
-            "://" in name or name.endswith((".com", ".org", ".net", ".io"))
-        ):
-            log.info(f"[open_app] treating as URL: {name}")
-            await _open_with_shell(name)
-            launched = True
-
-        # 3) Fallback: Windows search (requires pyautogui)
-        if not launched and IS_WINDOWS and pyautogui:
-            log.info(f"[open_app] falling back to Win search: {name}")
-            # minimize console to ensure Start menu gets focus
-            pyautogui.hotkey("win", "down")  # minimize
-            await asyncio.sleep(0.2)
-            pyautogui.press("win")
-            await asyncio.sleep(0.3)
-            pyautogui.typewrite(name)
-            await asyncio.sleep(0.5)
-            pyautogui.press("enter")
-            launched = True
-
-        if not launched:
-            return f"Could not launch '{name}'. Please check mapping or installation."
-
-        # Focus the window after a delay
-        focused = await _focus_window(name, retries=12, delay=0.5)
-        if focused:
-            return f"Opened and focused: {app_title}"
-        else:
-            return f"Opened {app_title}, but focus not confirmed."
-
-    except Exception as e:
-        log.exception("open_app failed")
-        return f"Failed to open '{app_title}': {e}"
-
+    return await asyncio.to_thread(hybrid_launch, name)
 
 @function_tool()
-async def close_app(context: RunContext, window_title: str) -> str:
-    """
-    Close a window whose title contains the given text. Example: "close notepad"
-    """
-    title = (window_title or "").strip().lower()
-    if not title:
-        return "Please specify which app/window to close."
+async def close_app(context: RunContext, app_title: str) -> str:
+    """Close an application or window by title keyword."""
+    if not app_title:
+        return "Please specify which window to close."
+    
+    title_kw = app_title.lower().strip()
+    closed_any = False
 
-    if not (IS_WINDOWS and win32gui and win32con):
-        return "Close not supported on this OS or dependencies missing."
-
-    def _enum_handler(hwnd, _):
-        try:
+    def _close_enum():
+        nonlocal closed_any
+        def enum_cb(hwnd, _):
+            nonlocal closed_any
             if win32gui.IsWindowVisible(hwnd):
-                if title in win32gui.GetWindowText(hwnd).lower():
+                title = win32gui.GetWindowText(hwnd).lower()
+                if title_kw in title and "friday" not in title:
                     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-        except Exception:
-            pass
+                    closed_any = True
+            return True
+        win32gui.EnumWindows(enum_cb, None)
 
-    try:
-        win32gui.EnumWindows(_enum_handler, None)
-        return f"Close requested for windows with: {window_title}"
-    except Exception as e:
-        log.exception("close_app failed")
-        return f"Failed to close '{window_title}': {e}"
+    await asyncio.to_thread(_close_enum)
+    if closed_any:
+        return f"Closed window matching '{app_title}'"
+    return f"No active window found matching '{app_title}'"

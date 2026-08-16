@@ -3,6 +3,7 @@ import subprocess
 import logging
 import sys
 import asyncio
+import shutil
 from fuzzywuzzy import process
 import string
 
@@ -25,13 +26,21 @@ logger = logging.getLogger(__name__)
 # -------------------------
 # Detect available drives
 # -------------------------
-def get_available_drives():
-    drives = []
-    for letter in string.ascii_uppercase:
-        drive = f"{letter}:/"
-        if os.path.exists(drive):
-            drives.append(drive)
-    return drives
+# -------------------------
+# Detect common user locations
+# -------------------------
+def get_user_target_directories():
+    user_home = os.path.expanduser("~")
+    target_dirs = [
+        os.path.join(user_home, "Desktop"),
+        os.path.join(user_home, "Downloads"),
+        os.path.join(user_home, "Documents"),
+        os.path.join(user_home, "Music"),
+        os.path.join(user_home, "Videos"),
+        os.path.join(user_home, "Pictures"),
+        os.getcwd()
+    ]
+    return [d for d in target_dirs if os.path.exists(d)]
 
 
 # -------------------------
@@ -42,29 +51,44 @@ async def focus_window(title_keyword: str) -> bool:
     if not gw:
         return False
 
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(0.2)
     title_keyword = title_keyword.lower().strip()
 
-    for window in gw.getAllWindows():
-        if title_keyword in window.title.lower():
-            if window.isMinimized:
-                window.restore()
-            window.activate()
-            return True
+    try:
+        for window in gw.getAllWindows():
+            if title_keyword in window.title.lower():
+                if window.isMinimized:
+                    window.restore()
+                window.activate()
+                return True
+    except Exception:
+        pass
     return False
 
 
-async def index_items(base_dirs):
-    """Index all files & folders inside base_dirs."""
+def _sync_index_items(base_dirs, max_depth=2, max_items=1000):
+    """Fast indexed scan of target user directories up to max_depth."""
     item_index = []
     for base_dir in base_dirs:
+        base_depth = base_dir.rstrip(os.sep).count(os.sep)
         for root, dirs, files in os.walk(base_dir):
+            current_depth = root.rstrip(os.sep).count(os.sep) - base_depth
+            if current_depth >= max_depth:
+                dirs.clear()  # Don't recurse deeper
             for d in dirs:
                 item_index.append({"name": d, "path": os.path.join(root, d), "type": "folder"})
             for f in files:
                 item_index.append({"name": f, "path": os.path.join(root, f), "type": "file"})
-    logger.info(f"✅ Indexed {len(item_index)} items from {base_dirs}")
+            if len(item_index) >= max_items:
+                break
+        if len(item_index) >= max_items:
+            break
+    logger.info(f"✅ Fast indexed {len(item_index)} items from target folders.")
     return item_index
+
+
+async def index_items(base_dirs):
+    return await asyncio.to_thread(_sync_index_items, base_dirs)
 
 
 async def search_item(query, index, item_type):
@@ -119,7 +143,7 @@ async def rename_item(old_path, new_path):
 async def delete_item(path):
     try:
         if os.path.isdir(path):
-            os.rmdir(path)
+            shutil.rmtree(path)
         else:
             os.remove(path)
         return f"🗑️ Deleted: {path}"
@@ -142,15 +166,16 @@ async def folder_file(command: str) -> str:
     - "play Resume.pdf"
     """
 
-    drives = get_available_drives()
-    index = await index_items(drives)
+    target_dirs = get_user_target_directories()
+    index = await index_items(target_dirs)
     command_lower = command.lower()
 
     if "create folder" in command_lower:
         folder_name = command.replace("create folder", "").strip()
         if not folder_name:
             return "❌ Please specify folder name."
-        path = os.path.join(drives[0], folder_name)
+        desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        path = os.path.join(desktop_dir, folder_name)
         return await create_folder(path)
 
     if "rename" in command_lower:
@@ -165,7 +190,8 @@ async def folder_file(command: str) -> str:
         return "❌ Invalid rename command."
 
     if "delete" in command_lower:
-        item = await search_item(command, index, "folder") or await search_item(command, index, "file")
+        target_name = command_lower.replace("delete", "").strip()
+        item = await search_item(target_name, index, "folder") or await search_item(target_name, index, "file")
         if item:
             return await delete_item(item["path"])
         return "❌ Nothing found to delete."
