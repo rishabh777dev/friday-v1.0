@@ -1,0 +1,12 @@
+{
+  "android_phone": {
+    "command": "python",
+    "args": ["d:/Friday_v1/mcp_servers/android_adb_server.py"],
+    "description": "Android phone control via ADB"
+  },
+  "windows_system": {
+    "command": "python",
+    "args": ["d:/Friday_v1/mcp_servers/windows_system_server.py"],
+    "description": "Windows system diagnostics"
+  }
+}

@@ -3,6 +3,7 @@ from datetime import datetime
 import logging
 import functools
 from core.ui_bridge import broadcast_state
+from core.reflexion.reflexion_engine import reflexion_engine
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ def get_friendly_tool_name(tool_name: str, kwargs: dict, args: tuple) -> str:
     return tool_name.replace("_", " ").title()
 
 def trace_tool(tool_func):
-    """Decorator for function_tools to automatically log high-precision execution timings and broadcast UI state."""
+    """Decorator for function_tools to automatically log high-precision execution timings, broadcast UI state, and auto-record reflexion logs."""
     @functools.wraps(tool_func)
     async def wrapper(context, *args, **kwargs):
         tool_name = tool_func.__name__
@@ -73,6 +74,7 @@ def trace_tool(tool_func):
         broadcast_state(state_mode, tool=friendly_label)
         log_tool_start(tool_name, kwargs, args)
         
+        args_preview = f"args={args}, kwargs={kwargs}"
         t0 = time.perf_counter()
         err = False
         res = ""
@@ -82,10 +84,26 @@ def trace_tool(tool_func):
         except Exception as e:
             err = True
             res = str(e)
+            # Auto-record failure lesson into Reflexion Engine
+            try:
+                reflexion_engine.record_lesson(
+                    task_domain=tool_name,
+                    problem=f"Failed with error: {str(e)[:150]}",
+                    solution="Investigate tool parameters or check service status."
+                )
+            except Exception:
+                pass
             raise
         finally:
             dt = (time.perf_counter() - t0) * 1000.0
             log_tool_finish(tool_name, dt, res, err)
+            # Log execution to Reflexion DB
+            try:
+                status_str = "FAILED" if err else "SUCCESS"
+                reflexion_engine.log_execution(tool_name, args_preview, status_str, dt, res if err else None)
+            except Exception:
+                pass
             # Return to speaking or breathing state
             broadcast_state("speaking")
     return wrapper
+

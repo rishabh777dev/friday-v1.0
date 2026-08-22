@@ -31,6 +31,8 @@ from tools.system_tools import get_weather, send_email
 from core.diagnostic_logger import trace_tool
 from datetime import datetime
 
+from core.guardrails.safety_engine import safety_guard
+
 log = logging.getLogger(__name__)
 
 @function_tool()
@@ -48,9 +50,21 @@ async def system_control(context: RunContext, action: str, target: str = "") -> 
     - action: 'open' (target=app name like 'claude', 'canva', 'antigravity', 'vs code', 'spotify', 'calculator', 'chrome', etc.)
     - action: 'close' (target=window title)
     - action: 'scroll_up' / 'scroll_down'
-    - action: 'folder_file' (target=command like 'open Downloads')
+    - action: 'folder_file' (target=command like 'open Downloads' or 'delete file.txt')
     """
     action = action.strip().lower()
+    
+    # ─── Safety Guardrail Check ───
+    safety_check = safety_guard.evaluate_action(
+        tool_name="system_control" if action != "folder_file" else "folder_file",
+        action=action if action != "folder_file" else target.split()[0] if target else "",
+        target=target
+    )
+    if not safety_check.allowed:
+        if safety_check.prompt:
+            return safety_check.prompt
+        return f"Blocked by Safety Guard: {safety_check.reason}"
+
     if action == "open":
         return await open_app(context, target)
     elif action == "close":
@@ -225,6 +239,17 @@ async def comms_and_reminders(context: RunContext, action: str, target: str = ""
     - action: 'set_reminder' (time_query='in 10 minutes to drink water'), 'send_email' (target='to_email', subject='...', message='...'), 'get_weather' (target='city name')
     """
     action = action.strip().lower()
+    
+    # ─── Safety Guardrail Check ───
+    safety_check = safety_guard.evaluate_action(
+        tool_name="comms_and_reminders",
+        action=action,
+        target=target,
+        kwargs={"message": message, "subject": subject}
+    )
+    if not safety_check.allowed and not safety_check.requires_confirmation:
+        return f"Blocked by Safety Guard: {safety_check.reason}"
+
     if action in ("set_reminder", "reminder", "remind"):
         return await set_reminder(context, time_query or message)
     elif action in ("send_email", "email", "mail"):

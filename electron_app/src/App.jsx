@@ -1,13 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Room, RoomEvent, Track } from 'livekit-client';
 import { ThinkingOrb } from 'thinking-orbs';
+import { Dashboard } from './Dashboard';
 import './App.css';
 
 export function App() {
-  const [currentAction, setCurrentAction] = useState('idle'); // 'idle' | 'listening' | 'speaking' | 'working' | 'searching' | 'solving'
+  const [currentAction, setCurrentAction] = useState('idle'); // 'idle' | 'listening' | 'speaking' | 'working' | 'searching' | 'solving' | 'muted'
   const [orbState, setOrbState] = useState('breathing');
   const [toolLabel, setToolLabel] = useState('');
+  const [isMuted, setIsMuted] = useState(false);
+  const [showDashboard, setShowDashboard] = useState(false);
   const roomRef = useRef(null);
+  const wsRef = useRef(null);
   const actionRef = useRef('idle');
 
   // Keep actionRef in sync to prevent WebRTC speaker race conditions
@@ -23,15 +27,28 @@ export function App() {
     function connectLocalBridge() {
       try {
         ws = new WebSocket('ws://127.0.0.1:8765');
+        wsRef.current = ws;
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            if (data.type === 'state') {
+            if (data.type === 'toggle_dashboard') {
+              setShowDashboard(prev => !prev);
+            } else if (data.type === 'state') {
               const rawState = (data.state || 'breathing').toLowerCase();
               const tool = data.tool || '';
 
               console.log('[Friday Bridge State]:', rawState, tool);
 
+              // Handle muted state
+              if (rawState === 'muted') {
+                setIsMuted(true);
+                setCurrentAction('muted');
+                setOrbState('breathing');
+                setToolLabel('');
+                return;
+              }
+              
+              setIsMuted(false);
               setToolLabel(tool);
               setCurrentAction(rawState);
 
@@ -52,6 +69,7 @@ export function App() {
           } catch (err) {}
         };
         ws.onclose = () => {
+          wsRef.current = null;
           wsReconnect = setTimeout(connectLocalBridge, 1200);
         };
       } catch (e) {
@@ -122,7 +140,20 @@ export function App() {
     };
   }, []);
 
-  const isExpanded = currentAction === 'speaking' || currentAction === 'working' || currentAction === 'searching' || currentAction === 'solving';
+  // Click-to-Wake: when muted, clicking the island sends a wake event
+  const handleIslandClick = () => {
+    if (isMuted && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'wake' }));
+    }
+  };
+
+  // Double click toggles dashboard
+  const handleIslandDoubleClick = (e) => {
+    e.stopPropagation();
+    setShowDashboard(prev => !prev);
+  };
+
+  const isExpanded = !isMuted && (currentAction === 'speaking' || currentAction === 'working' || currentAction === 'searching' || currentAction === 'solving');
 
   let displayLabel = toolLabel;
   if (!displayLabel) {
@@ -139,11 +170,25 @@ export function App() {
   }
 
   return (
-    <div id="island-container" className={isExpanded ? 'expanded' : 'collapsed'}>
-      <div className="orb-wrapper">
-        <ThinkingOrb key={orbState} state={orbState} size={64} theme="dark" />
+    <>
+      <div
+        id="island-container"
+        className={`${isExpanded ? 'expanded' : 'collapsed'}${isMuted ? ' muted' : ''}`}
+        onClick={handleIslandClick}
+        onDoubleClick={handleIslandDoubleClick}
+        style={{ cursor: isMuted ? 'pointer' : 'default' }}
+        title="Double-click to open Mission Control Dashboard"
+      >
+        <div className={`orb-wrapper${isMuted ? ' orb-muted' : ''}`}>
+          <ThinkingOrb key={orbState} state={orbState} size={64} theme="dark" />
+        </div>
+        {isExpanded && <div className="status-label">{displayLabel}</div>}
+        {isMuted && <div className="muted-dot" title="Click to wake Friday" />}
       </div>
-      {isExpanded && <div className="status-label">{displayLabel}</div>}
-    </div>
+
+      {showDashboard && <Dashboard onClose={() => setShowDashboard(false)} />}
+    </>
   );
 }
+
+

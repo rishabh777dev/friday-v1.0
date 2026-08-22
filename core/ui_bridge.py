@@ -13,6 +13,12 @@ logging.getLogger("websockets.protocol").setLevel(logging.WARNING)
 connected_clients = set()
 _ws_server_started = False
 _main_loop = None
+_wake_callback = None
+
+def set_wake_callback(callback):
+    """Register a callback to be called when the UI sends a wake event."""
+    global _wake_callback
+    _wake_callback = callback
 
 async def websocket_handler(websocket):
     connected_clients.add(websocket)
@@ -24,7 +30,18 @@ async def websocket_handler(websocket):
             "text": "FRIDAY",
             "tool": ""
         }))
-        await websocket.wait_closed()
+        # Listen for incoming messages (wake events, dashboard toggle)
+        async for message in websocket:
+            try:
+                data = json.loads(message)
+                msg_type = data.get("type", "")
+                if msg_type == "wake" and _wake_callback:
+                    _wake_callback()
+                    log.info("Wake event received from Dynamic Island click.")
+            except json.JSONDecodeError:
+                pass
+    except websockets.ConnectionClosed:
+        pass
     finally:
         connected_clients.discard(websocket)
 

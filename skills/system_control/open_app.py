@@ -114,28 +114,70 @@ async def open_app(context: RunContext, app_title: str) -> str:
 
     return await asyncio.to_thread(hybrid_launch, name)
 
-@function_tool()
-async def close_app(context: RunContext, app_title: str) -> str:
-    """Close an application or window by title keyword."""
+def _human_close_window(app_title: str) -> str:
     if not app_title:
         return "Please specify which window to close."
     
-    title_kw = app_title.lower().strip()
+    title_kw = app_title.lower().strip().replace("\u200b", "")
+    
+    alias_map = {
+        "edge": ["msedge.exe", "msedge"],
+        "microsoft edge": ["msedge.exe", "msedge"],
+        "chrome": ["chrome.exe", "chrome"],
+        "google chrome": ["chrome.exe", "chrome"],
+        "browser": ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe"],
+        "spotify": ["spotify.exe", "spotify"],
+        "code": ["code.exe", "code"],
+        "vs code": ["code.exe", "code"],
+        "vscode": ["code.exe", "code"],
+        "notepad": ["notepad.exe", "notepad"],
+        "calculator": ["calculatorapp.exe", "calc.exe", "calculator.exe"],
+        "terminal": ["windowsterminal.exe", "wt.exe", "powershell.exe", "cmd.exe"],
+    }
+    
+    matched_procs = alias_map.get(title_kw, [f"{title_kw}.exe", title_kw])
     closed_any = False
+    
+    import win32process
+    import psutil
 
-    def _close_enum():
+    def enum_cb(hwnd, _):
         nonlocal closed_any
-        def enum_cb(hwnd, _):
-            nonlocal closed_any
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd).lower()
-                if title_kw in title and "friday" not in title:
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                    closed_any = True
-            return True
-        win32gui.EnumWindows(enum_cb, None)
+        if win32gui.IsWindowVisible(hwnd):
+            raw_title = win32gui.GetWindowText(hwnd)
+            title = raw_title.lower().replace("\u200b", "").strip()
+            if not title or "friday" in title:
+                return True
+            
+            title_match = title_kw in title or any(p in title for p in matched_procs)
+            proc_match = False
+            
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid:
+                    proc_name = psutil.Process(pid).name().lower()
+                    if any(p in proc_name for p in matched_procs) or title_kw in proc_name:
+                        proc_match = True
+            except Exception:
+                pass
+                
+            if title_match or proc_match:
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                closed_any = True
+        return True
 
-    await asyncio.to_thread(_close_enum)
+    try:
+        win32gui.EnumWindows(enum_cb, None)
+    except Exception as e:
+        log.debug(f"EnumWindows close error: {e}")
+
     if closed_any:
-        return f"Closed window matching '{app_title}'"
+        return f"Closed '{app_title}' window."
+        
     return f"No active window found matching '{app_title}'"
+
+@function_tool()
+async def close_app(context: RunContext, app_title: str) -> str:
+    """Close an application or window by title keyword or process name."""
+    return await asyncio.to_thread(_human_close_window, app_title)
+

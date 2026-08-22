@@ -197,18 +197,21 @@ def _human_spotify_play(query: str):
         except Exception:
             pass
 
-    time.sleep(0.4)
+    time.sleep(0.35)
 
-    # 4. Press Enter to load search and select top track
-    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
+    # 4. Press Down Arrow to highlight the top search result
+    win32api.keybd_event(win32con.VK_DOWN, 0, 0, 0)
     time.sleep(0.03)
-    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_DOWN, 0, win32con.KEYEVENTF_KEYUP, 0)
     
-    time.sleep(0.3)
-    # 5. Press Enter to start playback on top track
+    time.sleep(0.15)
+
+    # 5. Press Shift + Enter (Spotify official shortcut to PLAY immediately!)
+    win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
     win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    time.sleep(0.03)
+    time.sleep(0.04)
     win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 async def spotify_search_play(context: RunContext = None, query: str = "") -> str:
     """Search and play a specific song, artist, album, or playlist on Spotify."""

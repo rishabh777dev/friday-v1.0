@@ -8,11 +8,9 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import asyncio
 import logging
-import threading
 import time
 from datetime import datetime
 import numpy as np
-import websockets
 from dotenv import load_dotenv
 
 # Add project root to sys.path
@@ -31,7 +29,7 @@ from google.genai import types
 from core.memory.memory_manager import memory_engine
 from core.reflexion.reflexion_engine import reflexion_engine
 from prompts.instructions import AGENT_INSTRUCTION, SESSION_INSTRUCTION
-from core.diagnostic_logger import log_user_turn, log_agent_turn, BOLD, GREEN, CYAN, MAGENTA, RESET
+from core.diagnostic_logger import log_user_turn, log_agent_turn, BOLD, GREEN, CYAN, MAGENTA, RED, RESET
 
 # 8 Consolidated High-Speed Tool Routers
 from core.unified_tools import (
@@ -40,8 +38,46 @@ from core.unified_tools import (
     memory_control, comms_and_reminders
 )
 
-from core.ui_bridge import ensure_ui_bridge_running, broadcast_state, broadcast_audio_level
+from core.ui_bridge import ensure_ui_bridge_running, broadcast_state, broadcast_audio_level, set_wake_callback
 from core.wakeword_engine import WakeWordDetector
+from core.state_machine import FridayStateMachine
+from core.hotkey_manager import HotkeyManager
+from core.proactive.observer import ProactiveObserver
+
+# ─── Global State ───────────────────────────────────────────────────────────
+friday_state = FridayStateMachine()
+hotkey_mgr = HotkeyManager()
+wake_detector = WakeWordDetector()
+proactive_observer = ProactiveObserver()
+
+# Register UI click-to-wake callback
+set_wake_callback(friday_state.unmute)
+
+# Mute keywords that Gemini will transcribe before we suppress audio
+MUTE_PHRASES = {"stop", "mute", "go to sleep", "stop listening", "sleep", "shut up"}
+UNMUTE_PHRASES = {"start", "wake up", "unmute", "start listening", "i'm back"}
+
+def _on_state_change(new_state: str):
+    """Callback: broadcast state changes to Dynamic Island UI."""
+    if new_state == "ACTIVE":
+        broadcast_state("listening")
+        print(f"\n{CYAN}{BOLD}⚡ FRIDAY IS AWAKE & LISTENING!{RESET}\n", flush=True)
+    elif new_state == "MUTED":
+        broadcast_state("muted")
+        print(f"\n{MAGENTA}{BOLD}🔇 FRIDAY IS MUTED — Say 'Hey Friday' or press Ctrl+Shift+Space to wake.{RESET}\n", flush=True)
+    elif new_state == "SLEEP":
+        broadcast_state("muted")
+        print(f"\n{MAGENTA}{BOLD}💤 FRIDAY ENTERED SLEEP MODE — Say 'Hey Friday' or press Ctrl+Shift+Space.{RESET}\n", flush=True)
+
+friday_state.on_state_change(_on_state_change)
+
+def _hotkey_toggle_mute():
+    """Global hotkey Ctrl+Shift+Space pressed."""
+    if friday_state.is_active:
+        friday_state.mute()
+    else:
+        friday_state.unmute()
+
 
 class Assistant(Agent):
     def __init__(self) -> None:
@@ -89,14 +125,9 @@ async def _find_local_audio_track(room: rtc.Room, timeout: float = 3.0):
             return None
         await asyncio.sleep(0.1)
 
-# Inactivity & Wake Word State
-last_interaction_time = time.monotonic()
-is_sleeping = False
-wake_detector = WakeWordDetector()
 
 async def audio_level_monitor(room: rtc.Room):
-    """Throttled audio monitor with wake-word detection & 60s auto-sleep timer."""
-    global last_interaction_time, is_sleeping
+    """Throttled audio monitor with wake-word detection & inactivity auto-sleep."""
     track = await _find_local_audio_track(room)
     if track is None:
         return
@@ -114,30 +145,22 @@ async def audio_level_monitor(room: rtc.Room):
                 if audio_data.size == 0:
                     continue
 
-                # Check for Inactivity Sleep (1 minute of silence)
-                if not is_sleeping and (now - last_interaction_time > 60.0):
-                    is_sleeping = True
-                    broadcast_state("breathing")
-                    print(f"\n{MAGENTA}{BOLD}💤 1 minute of inactivity reached — FRIDAY entered Sleep Mode.{RESET}", flush=True)
-                    print(f"{CYAN}   Say 'Hey Friday' or 'Friday' to wake up.{RESET}\n", flush=True)
+                # ─── Inactivity Auto-Sleep Check ───
+                if friday_state.is_active and friday_state.check_inactivity(60):
+                    friday_state.sleep()
 
-                # If Sleeping: Run Zero-Latency Local Wake Word Engine
-                if is_sleeping:
-                    # Accumulate ~80ms (1280 samples at 16kHz) for openWakeWord
-                    # Downsample 48kHz -> 16kHz by taking every 3rd sample
+                # ─── MUTED / SLEEP: Run Local Wake Word Engine ───
+                if not friday_state.is_active:
                     pcm_16k = audio_data[::3] if len(audio_data) > 0 else audio_data
                     audio_buffer.extend(pcm_16k)
                     if len(audio_buffer) >= 1280:
                         chunk = np.array(audio_buffer[:1280], dtype=np.int16)
                         audio_buffer = audio_buffer[1280:]
                         if wake_detector.process_frame(chunk):
-                            is_sleeping = False
-                            last_interaction_time = time.monotonic()
-                            broadcast_state("listening")
-                            print(f"\n{CYAN}{BOLD}⚡ WAKE WORD HEARD — FRIDAY IS AWAKE & LISTENING!{RESET}\n", flush=True)
+                            friday_state.unmute()
                     continue
 
-                # If Awake: Throttled UI Audio Level & Speech Activity Monitor
+                # ─── ACTIVE: Throttled UI Audio Level & Speech Activity ───
                 if now - last_broadcast_time < min_interval:
                     continue
                 last_broadcast_time = now
@@ -146,7 +169,7 @@ async def audio_level_monitor(room: rtc.Room):
                 normalized_rms = min(max(rms / 5000.0, 0.0), 1.0)
                 broadcast_audio_level(normalized_rms)
                 if normalized_rms > 0.06:
-                    last_interaction_time = now
+                    friday_state.update_interaction_time()
                     broadcast_state("listening")
             except Exception:
                 continue
@@ -159,40 +182,32 @@ server = AgentServer()
 
 @server.rtc_session()
 async def rtc_session(ctx: agents.JobContext):
-    global last_interaction_time, is_sleeping
     ensure_ui_bridge_running()
-    last_interaction_time = time.monotonic()
-    is_sleeping = False
+    friday_state.unmute()  # Start in ACTIVE state
 
-    session = AgentSession(
-        min_endpointing_delay=0.1,
-        max_endpointing_delay=1.0,
-        preemptive_generation=True,
-        min_interruption_duration=0.6,
-        resume_false_interruption=True,
-    )
+    # Start global hotkey listener
+    hotkey_mgr.start(on_toggle_mute_callback=_hotkey_toggle_mute)
 
-    # Attach LiveKit Events for Real-Time Terminal Transcripts & Dynamic Island
+    session = AgentSession()
+
+    # ─── LiveKit Events for Terminal Transcripts & Dynamic Island ───
     current_agent_st = "idle"
     current_user_st = "idle"
 
     def _sync_ui():
-        global last_interaction_time, is_sleeping
+        if not friday_state.is_active:
+            return  # Don't update UI while muted/sleeping
         if current_agent_st == "speaking":
-            last_interaction_time = time.monotonic()
-            is_sleeping = False
+            friday_state.update_interaction_time()
             broadcast_state("speaking")
         elif current_agent_st == "thinking":
-            last_interaction_time = time.monotonic()
-            is_sleeping = False
+            friday_state.update_interaction_time()
             broadcast_state("solving")
         elif current_user_st == "speaking":
-            last_interaction_time = time.monotonic()
-            is_sleeping = False
+            friday_state.update_interaction_time()
             broadcast_state("listening")
         else:
-            if not is_sleeping:
-                broadcast_state("breathing")
+            broadcast_state("breathing")
 
     @session.on("agent_state_changed")
     def on_agent_state(event):
@@ -208,20 +223,22 @@ async def rtc_session(ctx: agents.JobContext):
 
     @session.on("user_input_transcribed")
     def on_user_input(event):
-        global last_interaction_time, is_sleeping
-        last_interaction_time = time.monotonic()
-        is_sleeping = False
+        friday_state.update_interaction_time()
         text = getattr(event, "transcript", "")
         is_final = getattr(event, "is_final", True)
         if is_final and text and text.strip():
+            clean = text.strip().lower()
+
+            # Check for mute commands
+            if any(phrase in clean for phrase in MUTE_PHRASES) and friday_state.is_active:
+                friday_state.mute()
+
             log_user_turn(text.strip())
             broadcast_state("solving")
 
     @session.on("conversation_item_added")
     def on_item_added(event):
-        global last_interaction_time, is_sleeping
-        last_interaction_time = time.monotonic()
-        is_sleeping = False
+        friday_state.update_interaction_time()
         item = getattr(event, "item", None)
         if item:
             role = getattr(item, "role", "")
@@ -243,9 +260,19 @@ async def rtc_session(ctx: agents.JobContext):
         ),
     )
 
+    # Start background monitors
     audio_monitor_task = asyncio.create_task(audio_level_monitor(ctx.room))
+
+    # Start proactive observer (system health monitoring)
+    async def _proactive_speak(message: str):
+        """Callback for proactive observer to make Friday speak."""
+        print(f"{MAGENTA}{BOLD}[PROACTIVE] 🧠 {message}{RESET}", flush=True)
+
+    await proactive_observer.start(_proactive_speak)
+
     await ctx.connect()
-    print(f"\n{GREEN}{BOLD}✨ FRIDAY IS ONLINE & READY (LiveKit WebRTC + Gemini Live API Active){RESET}\n", flush=True)
+    print(f"\n{GREEN}{BOLD}✨ FRIDAY IS ONLINE & READY (LiveKit WebRTC + Gemini Live API Active){RESET}", flush=True)
+    print(f"{CYAN}   Hotkeys: Ctrl+Shift+Space = Toggle Mute | Ctrl+Shift+D = Dashboard{RESET}\n", flush=True)
     broadcast_state("breathing")
 
     await audio_monitor_task

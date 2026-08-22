@@ -123,11 +123,11 @@ User question: "{query}"
 Analyze the screenshot and give a concise, direct, helpful answer in 1-2 sentences.
 State exactly what application is open, any error or code lines, or key visual items."""
 
-            # Fast multi-model fallback chain (verified available 2026 models)
+            # Fast multi-model fallback chain (verified available models)
             models_to_try = [
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
                 "gemini-3.1-flash-lite",
-                "gemini-3.7-flash",
-                "gemini-3.5-flash",
                 "gemini-flash-latest"
             ]
             
@@ -144,7 +144,6 @@ State exactly what application is open, any error or code lines, or key visual i
                         config=types.GenerateContentConfig(
                             temperature=0.1,
                             max_output_tokens=150,
-                            thinking_config=types.ThinkingConfig(thinking_budget=0),
                         )
                     )
                     if response and response.text:
@@ -166,7 +165,7 @@ State exactly what application is open, any error or code lines, or key visual i
             return f"I had trouble reading the screen: {str(e)[:100]}"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=5.0)
+        return await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=12.0)
     except asyncio.TimeoutError:
         return "Screen analysis timed out, but I am still here and listening, Sir."
 
@@ -176,9 +175,9 @@ async def locate_ui_element_on_screen(description: str, active_window_only: bool
     """
     def _sync_locate():
         try:
-            img, (offset_left, offset_top, win_width, win_height) = capture_screen_image(active_window_only=active_window_only, max_dimension=512)
+            img, (offset_left, offset_top, win_width, win_height) = capture_screen_image(active_window_only=active_window_only, max_dimension=768)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=65)
+            img.save(buf, format="JPEG", quality=70)
             img_bytes = buf.getvalue()
 
             client = get_gemini_client()
@@ -190,9 +189,9 @@ Return ONLY a valid JSON object in the exact format:
 Coordinates must be normalized from 0 to 1000. If not found, return {{"found": false}}."""
 
             models_to_try = [
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
                 "gemini-3.1-flash-lite",
-                "gemini-3.7-flash",
-                "gemini-3.5-flash",
                 "gemini-flash-latest"
             ]
             response = None
@@ -208,7 +207,6 @@ Coordinates must be normalized from 0 to 1000. If not found, return {{"found": f
                         config=types.GenerateContentConfig(
                             temperature=0.0,
                             max_output_tokens=200,
-                            thinking_config=types.ThinkingConfig(thinking_budget=0),
                         )
                     )
                     if response and response.text:
@@ -217,40 +215,37 @@ Coordinates must be normalized from 0 to 1000. If not found, return {{"found": f
                     continue
 
             if response and response.text:
-                import re
-                raw_text = response.text.strip()
-                # 1. Try direct JSON parse
-                try:
-                    data = json.loads(raw_text)
-                except Exception:
-                    # 2. Extract JSON block via regex
-                    json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-                    if json_match:
-                        try:
-                            data = json.loads(json_match.group(0))
-                        except Exception:
-                            data = {}
-                    else:
-                        data = {}
+                clean_text = response.text.strip()
+                if "```json" in clean_text:
+                    clean_text = clean_text.split("```json")[1].split("```")[0].strip()
+                elif "```" in clean_text:
+                    clean_text = clean_text.split("```")[1].split("```")[0].strip()
 
-                if data.get("found", False) and "box_2d" in data:
-                    ymin, xmin, ymax, xmax = data["box_2d"]
-                    center_x_norm = (xmin + xmax) / 2.0 / 1000.0
-                    center_y_norm = (ymin + ymax) / 2.0 / 1000.0
-                    
-                    screen_x = int(offset_left + (center_x_norm * win_width))
-                    screen_y = int(offset_top + (center_y_norm * win_height))
+                data = json.loads(clean_text)
+                if data.get("found") and "box_2d" in data:
+                    box = data["box_2d"]
+                    # Calculate center point in actual window/screen pixel space
+                    center_y_norm = (box[0] + box[2]) / 2.0
+                    center_x_norm = (box[1] + box[3]) / 2.0
+
+                    target_x = int(offset_left + (center_x_norm / 1000.0) * win_width)
+                    target_y = int(offset_top + (center_y_norm / 1000.0) * win_height)
+
                     return {
                         "found": True,
-                        "x": screen_x,
-                        "y": screen_y,
-                        "box_2d": [ymin, xmin, ymax, xmax]
+                        "x": target_x,
+                        "y": target_y,
+                        "box_2d": box,
+                        "model": m
                     }
+
+            return {"found": False, "reason": "Element not identified in screen visual"}
+
         except Exception as e:
-            log.warning(f"Locate bounding box error: {e}")
-        return {"found": False}
+            log.debug(f"Locate UI element error: {e}")
+            return {"found": False, "error": str(e)}
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_sync_locate), timeout=5.0)
+        return await asyncio.wait_for(asyncio.to_thread(_sync_locate), timeout=12.0)
     except asyncio.TimeoutError:
-        return {"found": False}
+        return {"found": False, "error": "Vision locator timed out"}

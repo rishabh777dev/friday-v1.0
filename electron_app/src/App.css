@@ -71,3 +71,39 @@
     transform: translateX(0);
   }
 }
+
+/* Muted State Styling */
+#island-container.muted {
+  border-color: rgba(239, 68, 68, 0.35);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7), 0 0 12px rgba(239, 68, 68, 0.2);
+}
+
+.orb-wrapper.orb-muted {
+  opacity: 0.45;
+  filter: grayscale(0.6);
+  transition: opacity 0.3s ease, filter 0.3s ease;
+}
+
+.muted-dot {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  background-color: #ef4444;
+  border-radius: 50%;
+  box-shadow: 0 0 6px #ef4444;
+  animation: pulseMuted 2s infinite ease-in-out;
+}
+
+@keyframes pulseMuted {
+  0%, 100% {
+    opacity: 0.6;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.2);
+  }
+}
+
