@@ -45,13 +45,14 @@ class ProactiveObserver:
         severity = alert.get("severity", "info")
 
         # Deduplication check
+        alert_key = alert.get("key", message)
         now = time.time()
-        last_time = self._last_alert_times.get(message, 0.0)
+        last_time = self._last_alert_times.get(alert_key, 0.0)
         if now - last_time < self._dedup_window_seconds:
             logger.debug(f"Alert deduplicated (too soon): {message}")
             return
             
-        self._last_alert_times[message] = now
+        self._last_alert_times[alert_key] = now
 
         # Interruptibility check
         if self.interruptibility.should_interrupt(severity):

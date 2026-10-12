@@ -1,18 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Room, RoomEvent, Track } from 'livekit-client';
 import { ThinkingOrb } from 'thinking-orbs';
-import { Dashboard } from './Dashboard';
 import './App.css';
 
 export function App() {
-  const [currentAction, setCurrentAction] = useState('idle'); // 'idle' | 'listening' | 'speaking' | 'working' | 'searching' | 'solving' | 'muted'
+  const [currentAction, setCurrentAction] = useState('idle'); // 'idle' | 'listening' | 'speaking' | 'working' | 'searching' | 'solving'
   const [orbState, setOrbState] = useState('breathing');
   const [toolLabel, setToolLabel] = useState('');
-  const [isMuted, setIsMuted] = useState(false);
-  const [showDashboard, setShowDashboard] = useState(false);
   const roomRef = useRef(null);
-  const wsRef = useRef(null);
   const actionRef = useRef('idle');
+  const isWsConnectedRef = useRef(false);
+  const audioElementRef = useRef(null);
 
   // Keep actionRef in sync to prevent WebRTC speaker race conditions
   useEffect(() => {
@@ -27,28 +25,19 @@ export function App() {
     function connectLocalBridge() {
       try {
         ws = new WebSocket('ws://127.0.0.1:8765');
-        wsRef.current = ws;
+        ws.onopen = () => {
+          isWsConnectedRef.current = true;
+          console.log('[Friday Bridge]: Connected to authoritative backend bridge');
+        };
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            if (data.type === 'toggle_dashboard') {
-              setShowDashboard(prev => !prev);
-            } else if (data.type === 'state') {
+            if (data.type === 'state') {
               const rawState = (data.state || 'breathing').toLowerCase();
               const tool = data.tool || '';
 
               console.log('[Friday Bridge State]:', rawState, tool);
 
-              // Handle muted state
-              if (rawState === 'muted') {
-                setIsMuted(true);
-                setCurrentAction('muted');
-                setOrbState('breathing');
-                setToolLabel('');
-                return;
-              }
-              
-              setIsMuted(false);
               setToolLabel(tool);
               setCurrentAction(rawState);
 
@@ -65,14 +54,25 @@ export function App() {
               } else {
                 setOrbState('breathing');
               }
+
+              // Hardware defense: If muted or standby, immediately kill any playing audio
+              if (rawState === 'muted' || rawState === 'standby') {
+                if (audioElementRef.current) {
+                  try {
+                    audioElementRef.current.pause();
+                    audioElementRef.current.currentTime = 0;
+                  } catch (e) {}
+                }
+              }
             }
           } catch (err) {}
         };
         ws.onclose = () => {
-          wsRef.current = null;
+          isWsConnectedRef.current = false;
           wsReconnect = setTimeout(connectLocalBridge, 1200);
         };
       } catch (e) {
+        isWsConnectedRef.current = false;
         wsReconnect = setTimeout(connectLocalBridge, 1200);
       }
     }
@@ -95,26 +95,48 @@ export function App() {
             room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
               if (track.kind === Track.Kind.Audio) {
                 const audioElement = track.attach();
+                audioElementRef.current = audioElement;
                 audioElement.volume = 1.0;
                 audioElement.autoplay = true;
                 document.body.appendChild(audioElement);
+
+                // Hardware-level audio synchronization with speaker playout:
+                audioElement.onplay = () => {
+                  setCurrentAction('speaking');
+                  setOrbState('composing');
+                };
+                audioElement.onended = () => {
+                  setCurrentAction('idle');
+                  setOrbState('breathing');
+                };
+                audioElement.onpause = () => {
+                  if (actionRef.current === 'speaking') {
+                    setCurrentAction('idle');
+                    setOrbState('breathing');
+                  }
+                };
+
                 audioElement.play().catch(() => {});
               }
             });
 
-            // When Active Speakers change (User vs Agent speaking)
+            // When Active Speakers change (Fallback if local WebSocket bridge is offline)
             room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+              if (isWsConnectedRef.current) {
+                // Authoritative state already supplied via local WebSocket from Python backend
+                return;
+              }
+
               const agentSpeaking = speakers.some(s => s.isAgent || s.identity.includes('agent'));
               const userSpeaking = speakers.some(s => !s.isAgent && s.identity === 'rishi-user');
 
               if (agentSpeaking) {
                 setCurrentAction('speaking');
                 setOrbState('composing');
-              } else if (userSpeaking) {
+              } else if (userSpeaking && actionRef.current !== 'speaking') {
                 setCurrentAction('listening');
                 setOrbState('listening');
               } else {
-                // Only reset to idle if we were speaking or listening (do not override active tools/thinking)
                 if (actionRef.current === 'speaking' || actionRef.current === 'listening') {
                   setCurrentAction('idle');
                   setOrbState('breathing');
@@ -140,27 +162,17 @@ export function App() {
     };
   }, []);
 
-  // Click-to-Wake: when muted, clicking the island sends a wake event
-  const handleIslandClick = () => {
-    if (isMuted && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'wake' }));
-    }
-  };
-
-  // Double click toggles dashboard
-  const handleIslandDoubleClick = (e) => {
-    e.stopPropagation();
-    setShowDashboard(prev => !prev);
-  };
-
-  const isExpanded = !isMuted && (currentAction === 'speaking' || currentAction === 'working' || currentAction === 'searching' || currentAction === 'solving');
+  const isExpanded = currentAction !== 'idle' && currentAction !== 'breathing';
 
   let displayLabel = toolLabel;
   if (!displayLabel) {
     if (currentAction === 'speaking') displayLabel = 'Speaking....';
+    else if (currentAction === 'listening') displayLabel = 'Listening....';
     else if (currentAction === 'solving') displayLabel = 'Thinking....';
     else if (currentAction === 'searching') displayLabel = 'Searching....';
     else if (currentAction === 'working') displayLabel = 'Working....';
+    else if (currentAction === 'muted') displayLabel = 'Privacy Mode';
+    else if (currentAction === 'standby') displayLabel = 'Standing by';
     else displayLabel = 'Friday';
   } else {
     // Format tool labels cleanly e.g. "Opening Spotify...."
@@ -170,25 +182,11 @@ export function App() {
   }
 
   return (
-    <>
-      <div
-        id="island-container"
-        className={`${isExpanded ? 'expanded' : 'collapsed'}${isMuted ? ' muted' : ''}`}
-        onClick={handleIslandClick}
-        onDoubleClick={handleIslandDoubleClick}
-        style={{ cursor: isMuted ? 'pointer' : 'default' }}
-        title="Double-click to open Mission Control Dashboard"
-      >
-        <div className={`orb-wrapper${isMuted ? ' orb-muted' : ''}`}>
-          <ThinkingOrb key={orbState} state={orbState} size={64} theme="dark" />
-        </div>
-        {isExpanded && <div className="status-label">{displayLabel}</div>}
-        {isMuted && <div className="muted-dot" title="Click to wake Friday" />}
+    <div id="island-container" className={isExpanded ? 'expanded' : 'collapsed'}>
+      <div className="orb-wrapper">
+        <ThinkingOrb state={orbState} size={64} theme="dark" />
       </div>
-
-      {showDashboard && <Dashboard onClose={() => setShowDashboard(false)} />}
-    </>
+      {isExpanded && <div className="status-label">{displayLabel}</div>}
+    </div>
   );
 }
-
-

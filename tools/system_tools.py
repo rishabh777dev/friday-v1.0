@@ -7,7 +7,10 @@ from email.mime.text import MIMEText
 from typing import Optional
 from livekit.agents import function_tool, RunContext
 import requests
-from langchain_community.tools import DuckDuckGoSearchRun
+try:
+    from langchain_community.tools import DuckDuckGoSearchRun
+except ImportError:
+    DuckDuckGoSearchRun = None
 
 @function_tool()
 async def get_weather(

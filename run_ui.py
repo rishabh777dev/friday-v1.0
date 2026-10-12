@@ -1,5 +1,6 @@
 import sys
 import os
+import math
 import json
 import threading
 import asyncio
@@ -30,6 +31,7 @@ STATE_COLORS = {
 class WSBridge(QObject):
     state_changed = pyqtSignal(str, str, str) # state, text, tool
     audio_level_changed = pyqtSignal(float)
+    command_received = pyqtSignal(str)
 
 class DynamicIslandWindow(QWidget):
     def __init__(self):
@@ -82,6 +84,7 @@ class DynamicIslandWindow(QWidget):
         self.bridge = WSBridge()
         self.bridge.state_changed.connect(self.on_state_change)
         self.bridge.audio_level_changed.connect(self.on_audio_level)
+        self.bridge.command_received.connect(self.on_command)
         self.start_ws_listener()
 
         self.show()
@@ -130,14 +133,23 @@ class DynamicIslandWindow(QWidget):
 
         self.update()
 
+    def on_command(self, cmd: str):
+        if cmd == "toggle_visibility":
+            if self.isVisible():
+                self.hide()
+            else:
+                self.show()
+
     def on_audio_level(self, level):
         self.audio_level = self.audio_level * 0.6 + level * 0.4
 
     def update_animation(self):
         self.time += 0.016 # True real-time seconds
-        # Smooth spring interpolation for width & text opacity
-        self.current_width += (self.target_width - self.current_width) * 0.18
-        self.text_opacity += (self.target_text_opacity - self.text_opacity) * 0.20
+        # Organic fluid spring physics with natural liquid surface tension
+        force = (self.target_width - self.current_width) * 0.26
+        self.width_velocity = (getattr(self, 'width_velocity', 0.0) + force) * 0.72
+        self.current_width += self.width_velocity
+        self.text_opacity += (self.target_text_opacity - self.text_opacity) * 0.22
         self.update()
 
     def paintEvent(self, event):
@@ -157,11 +169,42 @@ class DynamicIslandWindow(QWidget):
         capsule_rect = QRectF(x, y, w, h)
         radius = h / 2.0
         
-        # Deep Obsidian Glass Capsule
-        bg_brush = QBrush(QColor(24, 28, 36, 248))
-        painter.setBrush(bg_brush)
-        painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+        # Ambient Liquid Drop Shadow (AMOLED Deep Space)
+        shadow_rect = QRectF(x - 2.0, y + 2.0, w + 4.0, h + 4.0)
+        shadow_brush = QBrush(QColor(0, 0, 0, 120))
+        painter.setBrush(shadow_brush)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(shadow_rect, radius + 2.0, radius + 2.0)
+
+        # Translucent AMOLED Pitch Liquid Glass Body
+        glass_grad = QLinearGradient(x, y, x, y + h)
+        glass_grad.setColorAt(0.0, QColor(22, 24, 29, 190))   # Top glass meniscus
+        glass_grad.setColorAt(0.42, QColor(6, 7, 9, 215))    # Mid-body obsidian
+        glass_grad.setColorAt(1.0, QColor(0, 0, 0, 235))     # AMOLED true black base
+        painter.setBrush(QBrush(glass_grad))
+        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0)) # Prismatic glass rim
         painter.drawRoundedRect(capsule_rect, radius, radius)
+
+        # Upper Meniscus Lens Sheen
+        meniscus_rect = QRectF(x + 2.0, y + 1.0, w - 4.0, h * 0.46)
+        meniscus_grad = QLinearGradient(x, y, x, y + h * 0.46)
+        meniscus_grad.setColorAt(0.0, QColor(255, 255, 255, 22))
+        meniscus_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(QBrush(meniscus_grad))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(meniscus_rect, radius - 1.0, radius - 1.0)
+
+        # Top Specular Horizon Sheen Line
+        sheen_start_x = x + (w * 0.16)
+        sheen_end_x = x + (w * 0.84)
+        if sheen_end_x > sheen_start_x:
+            sheen_grad = QLinearGradient(sheen_start_x, y + 0.5, sheen_end_x, y + 0.5)
+            sheen_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+            sheen_grad.setColorAt(0.5, QColor(255, 255, 255, 125))
+            sheen_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            sheen_pen = QPen(QBrush(sheen_grad), 1.0)
+            painter.setPen(sheen_pen)
+            painter.drawLine(QPointF(sheen_start_x, y + 0.5), QPointF(sheen_end_x, y + 0.5))
         
         active_color = STATE_COLORS.get(self.state, STATE_COLORS["connecting"])
         
@@ -235,6 +278,8 @@ class DynamicIslandWindow(QWidget):
                                 )
                             elif data.get("type") == "audio_level":
                                 self.bridge.audio_level_changed.emit(float(data.get("level", 0.0)))
+                            elif data.get("type") == "command":
+                                self.bridge.command_received.emit(data.get("command", ""))
                 except Exception:
                     await asyncio.sleep(2.0)
 

@@ -7,6 +7,8 @@ import win32api
 import win32con
 import win32clipboard
 import win32gui
+import win32process
+import psutil
 from livekit.agents import function_tool, RunContext
 
 log = logging.getLogger(__name__)
@@ -17,6 +19,7 @@ def human_windows_launch(query: str) -> str:
     1. Taps Windows Key (Win)
     2. Types query into Start Menu search
     3. Presses Enter to launch top result
+    Uses robust OS timing delays to prevent dropped keystrokes.
     """
     clean_q = query.strip()
     if not clean_q:
@@ -27,8 +30,8 @@ def human_windows_launch(query: str) -> str:
     time.sleep(0.02)
     win32api.keybd_event(win32con.VK_LWIN, 0, win32con.KEYEVENTF_KEYUP, 0)
 
-    # 2. Short pause for Start Menu search bar to appear
-    time.sleep(0.12)
+    # 2. Paced pause for Windows Start Menu to render and focus search box
+    time.sleep(0.18)
 
     # 3. Paste query directly into Windows Start search (instant < 2ms)
     pasted = False
@@ -58,11 +61,11 @@ def human_windows_launch(query: str) -> str:
         # Fallback to direct key typing
         try:
             import pyautogui
-            pyautogui.write(clean_q, interval=0.01)
+            pyautogui.write(clean_q, interval=0.015)
         except Exception:
             pass
 
-    # 4. Short pause for Windows to select the top match
+    # 4. Paced pause for Windows Search indexing to select the top application match
     time.sleep(0.25)
 
     # 5. Press Enter to launch
@@ -72,7 +75,7 @@ def human_windows_launch(query: str) -> str:
     
     if pasted and old_clipboard is not None:
         try:
-            time.sleep(0.1)
+            time.sleep(0.15)
             win32clipboard.OpenClipboard()
             win32clipboard.EmptyClipboard()
             win32clipboard.SetClipboardText(old_clipboard, win32clipboard.CF_UNICODETEXT)
@@ -82,10 +85,37 @@ def human_windows_launch(query: str) -> str:
 
     return f"Opened and focused '{clean_q}' via Windows Start"
 
+# Explicit categories for intent separation
+SINGLE_INSTANCE_APPS = {
+    "spotify", "whatsapp", "calculator", "settings", "slack", "discord",
+    "telegram", "signal"
+}
+BROWSER_APPS = {
+    "chrome", "google chrome", "msedge", "edge", "microsoft edge", "brave", "firefox"
+}
+
 def hybrid_launch(query: str) -> str:
+    """
+    Intelligent launch router:
+    - For single-instance apps (Spotify, WhatsApp, Calculator): switches to existing window if running.
+    - For browsers (Chrome, Edge, Brave): launches a clean browser window instead of hijacking to background tabs.
+    - Uses ShellExecute / Start Menu shortcut indexing first, with robust Start Menu typing as fallback.
+    """
+    from .window_manager import focus_window, list_open_windows
     from .app_launcher import launch_application_dynamically
     
-    # Use subprocess.CREATE_NO_WINDOW flag concepts
+    q = query.strip().lower()
+
+    # 1. For single-instance apps: if already running, switch to it instantly (<2ms)
+    if any(app in q for app in SINGLE_INSTANCE_APPS) and not any(w in q for w in ("new", "another", "fresh")):
+        open_wins = list_open_windows(include_minimized=True)
+        for w in open_wins:
+            if q in w["title"].lower() or q in w["exe"].lower():
+                res = focus_window(query)
+                if "Focused" in res:
+                    return f"Switched to already running '{w['title']}'."
+
+    # 2. Dynamic launch via ShellExecute / Start Menu Index (handles browsers & new instances cleanly)
     # Disable handle inheritance so launched apps don't print logs into Friday's terminal
     import ctypes
     try:
@@ -100,6 +130,7 @@ def hybrid_launch(query: str) -> str:
     if success:
         return msg
         
+    # 3. Fallback: Paced Windows Start Menu Search
     return human_windows_launch(query)
 
 @function_tool()
@@ -114,70 +145,47 @@ async def open_app(context: RunContext, app_title: str) -> str:
 
     return await asyncio.to_thread(hybrid_launch, name)
 
-def _human_close_window(app_title: str) -> str:
+@function_tool()
+async def close_app(context: RunContext, app_title: str) -> str:
+    """Close an application or window by title keyword or owning process name."""
     if not app_title:
         return "Please specify which window to close."
     
-    title_kw = app_title.lower().strip().replace("\u200b", "")
-    
-    alias_map = {
-        "edge": ["msedge.exe", "msedge"],
-        "microsoft edge": ["msedge.exe", "msedge"],
-        "chrome": ["chrome.exe", "chrome"],
-        "google chrome": ["chrome.exe", "chrome"],
-        "browser": ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe"],
-        "spotify": ["spotify.exe", "spotify"],
-        "code": ["code.exe", "code"],
-        "vs code": ["code.exe", "code"],
-        "vscode": ["code.exe", "code"],
-        "notepad": ["notepad.exe", "notepad"],
-        "calculator": ["calculatorapp.exe", "calc.exe", "calculator.exe"],
-        "terminal": ["windowsterminal.exe", "wt.exe", "powershell.exe", "cmd.exe"],
-    }
-    
-    matched_procs = alias_map.get(title_kw, [f"{title_kw}.exe", title_kw])
+    title_kw = app_title.lower().strip()
     closed_any = False
-    
-    import win32process
-    import psutil
 
-    def enum_cb(hwnd, _):
+    def _close_enum():
         nonlocal closed_any
-        if win32gui.IsWindowVisible(hwnd):
-            raw_title = win32gui.GetWindowText(hwnd)
-            title = raw_title.lower().replace("\u200b", "").strip()
-            if not title or "friday" in title:
-                return True
-            
-            title_match = title_kw in title or any(p in title for p in matched_procs)
-            proc_match = False
-            
-            try:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if pid:
-                    proc_name = psutil.Process(pid).name().lower()
-                    if any(p in proc_name for p in matched_procs) or title_kw in proc_name:
-                        proc_match = True
-            except Exception:
-                pass
-                
-            if title_match or proc_match:
-                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                closed_any = True
-        return True
+        def enum_cb(hwnd, _):
+            nonlocal closed_any
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd).lower()
+                clean_title = title.replace("\u200b", "").replace("\ufeff", "").strip()
+                if "friday" in clean_title:
+                    return True
 
-    try:
+                matched = False
+                if title_kw in clean_title:
+                    matched = True
+                else:
+                    # Match owning process name (e.g. chrome.exe, brave.exe, spotify.exe, msedge.exe)
+                    try:
+                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                        if pid:
+                            proc = psutil.Process(pid)
+                            proc_name = proc.name().lower()
+                            if title_kw in proc_name or title_kw in proc_name.replace(".exe", ""):
+                                matched = True
+                    except Exception:
+                        pass
+
+                if matched:
+                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                    closed_any = True
+            return True
         win32gui.EnumWindows(enum_cb, None)
-    except Exception as e:
-        log.debug(f"EnumWindows close error: {e}")
 
+    await asyncio.to_thread(_close_enum)
     if closed_any:
-        return f"Closed '{app_title}' window."
-        
+        return f"Closed window matching '{app_title}'"
     return f"No active window found matching '{app_title}'"
-
-@function_tool()
-async def close_app(context: RunContext, app_title: str) -> str:
-    """Close an application or window by title keyword or process name."""
-    return await asyncio.to_thread(_human_close_window, app_title)
-

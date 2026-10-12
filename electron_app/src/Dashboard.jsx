@@ -291,5 +291,4 @@ const Dashboard = ({ onClose }) => {
   );
 };
 
-export { Dashboard };
 export default Dashboard;

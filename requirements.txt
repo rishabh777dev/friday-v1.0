@@ -3,7 +3,6 @@ livekit-agents>=1.6.10
 livekit-plugins-google>=1.6.9
 livekit-plugins-noise-cancellation
 google-cloud-speech
-protobuf<6.0.0,>=5.29.3
 
 # Environment and configuration
 python-dotenv
@@ -20,7 +19,6 @@ plyer
 pyperclip
 Pillow
 mss
-psutil
 
 # File and folder operations
 fuzzywuzzy
@@ -37,7 +35,5 @@ langchain_community
 # Spotify integration
 spotipy>=2.23.0
 
-# Audio & Wake word monitoring
+# Audio monitoring for UI
 sounddevice
-vosk
-

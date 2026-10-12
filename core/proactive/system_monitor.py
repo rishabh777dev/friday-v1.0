@@ -95,9 +95,10 @@ class SystemMonitor:
                 
             await asyncio.sleep(5.0)
 
-    def _generate_alert(self, severity: str, message: str, details: Dict[str, Any]) -> None:
+    def _generate_alert(self, severity: str, message: str, details: Dict[str, Any], key: str = "") -> None:
         """Helper to invoke the alert callback."""
         alert = {
+            "key": key or message,
             "severity": severity,
             "message": message,
             "details": details
@@ -116,35 +117,42 @@ class SystemMonitor:
         if len(self._cpu_history) > 3:
             self._cpu_history.pop(0)
 
-        # CPU > 90% sustained for 3+ polls
+        # CPU > 90% sustained for 3+ polls (15 seconds)
         if len(self._cpu_history) == 3 and all(c > 90.0 for c in self._cpu_history):
             self._generate_alert(
                 "warning", 
-                "High CPU usage sustained.", 
-                {"cpu_percent": cpu, "history": list(self._cpu_history)}
+                f"System CPU utilization is sustained at {int(cpu)} percent.", 
+                {"cpu_percent": cpu, "history": list(self._cpu_history)},
+                key="cpu_sustained_high"
             )
 
         # RAM > 85%
         if snapshot["ram_percent"] > 85.0:
+            ram = int(snapshot["ram_percent"])
             self._generate_alert(
                 "warning",
-                "High RAM usage detected.",
-                {"ram_percent": snapshot["ram_percent"], "top_processes": snapshot["top_processes"]}
+                f"System memory usage is elevated at {ram} percent.",
+                {"ram_percent": snapshot["ram_percent"], "top_processes": snapshot["top_processes"]},
+                key="ram_high"
             )
 
         # Battery < 20% and not charging
         if snapshot["battery_percent"] < 20.0 and not snapshot["is_charging"]:
+            bat = int(snapshot["battery_percent"])
             self._generate_alert(
                 "critical",
-                "Battery level critical and not charging.",
-                {"battery_percent": snapshot["battery_percent"]}
+                f"Battery level is critical at {bat} percent and not connected to power.",
+                {"battery_percent": snapshot["battery_percent"]},
+                key="battery_critical"
             )
 
-        # Any single process using > 2GB RAM
+        # Process using > 4GB RAM
         for proc in snapshot["top_processes"]:
-            if proc["memory_mb"] > 2048.0:
+            if proc["memory_mb"] > 4096.0:
+                mb = int(proc["memory_mb"])
                 self._generate_alert(
                     "info",
-                    f"Process {proc['name']} is using significant memory.",
-                    {"process": proc}
+                    f"Process {proc['name']} is using {mb} megabytes of RAM.",
+                    {"process": proc},
+                    key=f"proc_ram_{proc['name']}"
                 )

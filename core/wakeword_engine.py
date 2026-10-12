@@ -22,7 +22,7 @@ class WakeWordDetector:
             # Suppress noisy C++ Kaldi logs
             vosk.SetLogLevel(-1)
             self.model = vosk.Model(lang="en-us")
-            grammar = '["hey friday", "friday", "wake up friday", "hello friday", "friday wake up", "friday start", "start", "wake up", "unmute", "[unk]"]'
+            grammar = '["hey friday", "friday", "wake up friday", "hello friday", "friday wake up", "friday start", "start", "wake up", "[unk]"]'
             self.rec = vosk.KaldiRecognizer(self.model, 16000, grammar)
             self.rec.SetWords(False)
             log.info("Local 'Hey Friday' Wake Word detector initialized successfully.")
@@ -34,24 +34,24 @@ class WakeWordDetector:
     def process_frame(self, pcm_16k_16bit: np.ndarray) -> bool:
         """
         Processes 16kHz 16-bit mono PCM audio chunk.
-        Returns True if 'Hey Friday', 'Friday', 'Start', or 'Wake up' is detected.
+        Returns True if 'Hey Friday', 'Friday', 'start', or 'wake up' is detected.
         """
         if self.rec is None:
             return False
 
+        wake_terms = ("friday", "start", "wake up")
         try:
             data_bytes = pcm_16k_16bit.tobytes()
-            wake_keywords = ("friday", "start", "wake", "unmute")
             if self.rec.AcceptWaveform(data_bytes):
                 res = json.loads(self.rec.Result())
                 text = res.get("text", "").lower()
-                if any(kw in text for kw in wake_keywords):
+                if any(w in text for w in wake_terms):
                     log.info(f"⚡ WAKE WORD HEARD (Full): '{text}'")
                     return True
             else:
                 partial = json.loads(self.rec.PartialResult())
                 text = partial.get("partial", "").lower()
-                if any(kw in text for kw in wake_keywords):
+                if any(w in text for w in wake_terms):
                     log.info(f"⚡ WAKE WORD HEARD (Partial): '{text}'")
                     self.rec.Reset()
                     return True

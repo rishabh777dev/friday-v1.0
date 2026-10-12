@@ -1,37 +1,108 @@
-/* Dynamic Island Container */
+/* ==========================================================================
+   FRIDAY DYNAMIC ISLAND — AMOLED PITCH LIQUID GLASS
+   True physical glass optics, multi-layer specular highlights, and
+   fluid spring morphing designed specifically for OLED / AMOLED panels.
+   ========================================================================== */
+
+/* Dynamic Island Liquid Glass Container */
 #island-container {
   -webkit-app-region: drag;
   display: flex;
   align-items: center;
   height: 46px;
-  background: rgba(13, 15, 18, 0.96);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  
+  /* Pitch Black Translucent AMOLED Glass Base */
+  background: linear-gradient(
+    180deg,
+    rgba(22, 24, 29, 0.74) 0%,
+    rgba(6, 7, 9, 0.82) 40%,
+    rgba(0, 0, 0, 0.88) 100%
+  );
+
+  /* Deep Multi-Stage Refractive Backdrop Blur */
+  backdrop-filter: blur(36px) saturate(200%) contrast(108%);
+  -webkit-backdrop-filter: blur(36px) saturate(200%) contrast(108%);
+
+  /* Specular Glass Perimeter Edge */
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6), inset 0 1px 1px rgba(255, 255, 255, 0.1);
-  transition: width 0.35s cubic-bezier(0.16, 1, 0.3, 1), padding 0.35s ease;
+
+  /* AMOLED Liquid Glass Shadow & Inner Prism Reflections */
+  box-shadow: 
+    0 16px 36px -4px rgba(0, 0, 0, 0.88),
+    0 4px 14px 0 rgba(0, 0, 0, 0.65),
+    0 1px 3px 0 rgba(0, 0, 0, 0.45),
+    inset 0 1px 1.5px 0 rgba(255, 255, 255, 0.38),
+    inset 0 0.5px 0.5px 0 rgba(255, 255, 255, 0.52),
+    inset 0 -1px 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 0 16px 0 rgba(255, 255, 255, 0.03);
+
+  /* Organic Fluid Spring Morphing */
+  transition: 
+    width 0.46s cubic-bezier(0.2, 0.92, 0.2, 1.06),
+    padding 0.42s cubic-bezier(0.2, 0.92, 0.2, 1.06),
+    box-shadow 0.4s ease,
+    border-color 0.4s ease;
+
   position: relative;
   overflow: hidden;
   box-sizing: border-box;
 }
 
-/* Collapsed Circle Mode (Idle & Listening) */
+/* Specular Horizon Lip — Razor-thin optical horizon sheen */
+#island-container::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14%;
+  right: 14%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.48) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 0.35s ease;
+}
+
+/* Liquid Meniscus Curvature — Glass upper-dome highlight */
+#island-container::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 3px;
+  right: 3px;
+  height: 46%;
+  border-radius: 9999px 9999px 50% 50%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(255, 255, 255, 0.02) 60%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Collapsed Liquid Bead (Idle & Listening) */
 #island-container.collapsed {
   width: 46px;
   padding: 0;
   justify-content: center;
 }
 
-/* Expanded Pill Mode (Left Orb + Text beside it) */
+/* Expanded Liquid Capsule Mode */
 #island-container.expanded {
-  width: 200px;
-  padding: 0 20px 0 8px;
+  width: 216px;
+  padding: 0 18px 0 6px;
   justify-content: flex-start;
   gap: 12px;
 }
 
-/* Thinking Orb Canvas Wrapper */
+/* Thinking Orb Canvas Wrapper (Kept 100% Intact as Requested) */
 .orb-wrapper {
   width: 34px;
   height: 34px;
@@ -40,6 +111,7 @@
   justify-content: center;
   flex-shrink: 0;
   position: relative;
+  z-index: 3;
 }
 
 .orb-wrapper canvas {
@@ -48,62 +120,31 @@
   display: block;
 }
 
-/* Status Label (Clean, Elegant Typography matching screenshot) */
+/* Status Label — Optical Glass Depth Typography */
 .status-label {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
-  font-size: 15px;
-  font-weight: 400;
-  letter-spacing: -0.2px;
-  color: #e2e8f0;
+  font-size: 14.5px;
+  font-weight: 450;
+  letter-spacing: -0.15px;
+  color: rgba(248, 250, 252, 0.94);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  animation: labelFadeIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: liquidTextBloom 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  z-index: 3;
 }
 
-@keyframes labelFadeIn {
-  from {
+/* Smooth Liquid Text Reveal */
+@keyframes liquidTextBloom {
+  0% {
     opacity: 0;
-    transform: translateX(-4px);
+    filter: blur(5px);
+    transform: translateX(-6px) scale(0.97);
   }
-  to {
+  100% {
     opacity: 1;
-    transform: translateX(0);
+    filter: blur(0px);
+    transform: translateX(0) scale(1);
   }
 }
-
-/* Muted State Styling */
-#island-container.muted {
-  border-color: rgba(239, 68, 68, 0.35);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7), 0 0 12px rgba(239, 68, 68, 0.2);
-}
-
-.orb-wrapper.orb-muted {
-  opacity: 0.45;
-  filter: grayscale(0.6);
-  transition: opacity 0.3s ease, filter 0.3s ease;
-}
-
-.muted-dot {
-  position: absolute;
-  bottom: 8px;
-  right: 8px;
-  width: 7px;
-  height: 7px;
-  background-color: #ef4444;
-  border-radius: 50%;
-  box-shadow: 0 0 6px #ef4444;
-  animation: pulseMuted 2s infinite ease-in-out;
-}
-
-@keyframes pulseMuted {
-  0%, 100% {
-    opacity: 0.6;
-    transform: scale(0.9);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.2);
-  }
-}
-

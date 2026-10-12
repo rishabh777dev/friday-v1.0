@@ -4,7 +4,11 @@ import logging
 import sys
 import asyncio
 import shutil
-from fuzzywuzzy import process
+import difflib
+try:
+    from fuzzywuzzy import process
+except ImportError:
+    process = None
 import string
 
 try:
@@ -92,16 +96,23 @@ async def index_items(base_dirs):
 
 
 async def search_item(query, index, item_type):
-    """Fuzzy match item from index."""
+    """Fuzzy match item from index with difflib fallback."""
     filtered = [item for item in index if item["type"] == item_type]
     choices = [item["name"] for item in filtered]
     if not choices:
         return None
-    best_match, score = process.extractOne(query, choices)
-    if score > 70:
-        for item in filtered:
-            if item["name"] == best_match:
-                return item
+    if process is not None:
+        best_match, score = process.extractOne(query, choices)
+        if score > 70:
+            for item in filtered:
+                if item["name"] == best_match:
+                    return item
+    else:
+        matches = difflib.get_close_matches(query, choices, n=1, cutoff=0.5)
+        if matches:
+            for item in filtered:
+                if item["name"] == matches[0]:
+                    return item
     return None
 
 

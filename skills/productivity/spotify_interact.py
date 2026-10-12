@@ -197,19 +197,23 @@ def _human_spotify_play(query: str):
         except Exception:
             pass
 
-    time.sleep(0.35)
+    time.sleep(0.4)
 
-    # 4. Press Down Arrow to highlight the top search result
+    # 4. Press Enter to submit search
+    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
+    time.sleep(0.03)
+    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    
+    time.sleep(0.3)
+    # 5. Press Down Arrow to highlight top track, then Shift+Enter to immediately trigger playback
     win32api.keybd_event(win32con.VK_DOWN, 0, 0, 0)
     time.sleep(0.03)
     win32api.keybd_event(win32con.VK_DOWN, 0, win32con.KEYEVENTF_KEYUP, 0)
-    
-    time.sleep(0.15)
+    time.sleep(0.1)
 
-    # 5. Press Shift + Enter (Spotify official shortcut to PLAY immediately!)
     win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
     win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    time.sleep(0.04)
+    time.sleep(0.03)
     win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
     win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
 

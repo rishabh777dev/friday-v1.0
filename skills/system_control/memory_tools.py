@@ -10,12 +10,26 @@ log = logging.getLogger(__name__)
 async def remember_user_detail(context: RunContext, category: str, topic: str, detail: str) -> str:
     """
     Save a new fact, preference, contact, or piece of knowledge about Rishabh/Rishi to permanent memory.
-    Categories: 'contact', 'preference', 'project', 'habit', 'personal'.
+    Categories: 'contact', 'preference', 'project', 'habit', 'personal', 'link'.
     Examples:
-      - category="contact", topic="spidy", detail="spidy77@gmail.com"
+      - category="contact", topic="spidy", detail="9876543210"
+      - category="link", topic="Ayush", detail="works on Project Friday"
       - category="preference", topic="music", detail="Loves Interstellar soundtrack when coding"
     """
     try:
+        cat_clean = category.strip().lower()
+        if cat_clean in ("link", "relation", "graph"):
+            # Format: topic="Source", detail="RELATION_TYPE -> Target" or "RELATION Target"
+            parts = detail.split("->") if "->" in detail else detail.split(" to ")
+            if len(parts) == 2:
+                rel = parts[0].strip()
+                tgt = parts[1].strip()
+                memory_engine.link_entities(topic, rel, tgt)
+                return f"🕸️ Linked in Cortex Graph: {topic} ──[{rel}]──► {tgt}"
+            else:
+                memory_engine.link_entities("Rishi", "ASSOCIATED_WITH", topic, context=detail)
+                return f"🕸️ Linked in Cortex Graph: Rishi ──[ASSOCIATED_WITH]──► {topic} ({detail})"
+
         res = memory_engine.remember_fact(category, topic, detail)
         log.info(f"[Memory] {res}")
         return res
@@ -26,16 +40,32 @@ async def remember_user_detail(context: RunContext, category: str, topic: str, d
 @function_tool()
 async def recall_memory(context: RunContext, query: str) -> str:
     """
-    Search your persistent memory database for saved contacts, preferences, project details, or facts about Rishabh.
+    Search your persistent memory database and Cortex Graph for saved contacts, preferences, relationships, or facts about Rishabh.
     """
     try:
         facts = memory_engine.recall_facts(query, limit=5)
-        if not facts:
+        
+        # Also query the Stark Cortex Graph for relational connections
+        graph_ent = memory_engine.resolve_entity(query)
+        related_entities = []
+        if graph_ent:
+            related_entities = memory_engine.query_related(graph_ent["id"], max_depth=2)
+
+        if not facts and not related_entities:
             return f"No specific memory found matching '{query}'."
         
-        result_lines = [f"Found {len(facts)} memory entries:"]
-        for f in facts:
-            result_lines.append(f"- [{f['category']}] {f['topic']}: {f['detail']}")
+        result_lines = []
+        if facts:
+            result_lines.append(f"Found {len(facts)} memory facts:")
+            for f in facts:
+                result_lines.append(f"• [{f['category']}] {f['topic']}: {f['detail']}")
+
+        if related_entities:
+            result_lines.append(f"\nCortex Graph Connections for '{graph_ent['name']}':")
+            for r in related_entities[:5]:
+                extra = f" (Attrs: {r['attributes']})" if r['attributes'] else ""
+                result_lines.append(f"• ──[{r['rel_type']}]──► {r['name']} [{r['entity_type']}]{extra}")
+
         return "\n".join(result_lines)
     except Exception as e:
         return f"Error recalling memory: {e}"

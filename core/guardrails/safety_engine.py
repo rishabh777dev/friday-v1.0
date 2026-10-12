@@ -1,153 +1,236 @@
+"""
+FRIDAY Autonomous Safety and Action Guardrail Engine
+Stark Industries Two-Phase Authorization Protocol
+"""
 import time
 import uuid
 import logging
 from enum import Enum
-from dataclasses import dataclass
-from typing import Optional, Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple, NamedTuple, Callable
 
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 class RiskLevel(Enum):
-    SAFE = "SAFE"
-    CAUTION = "CAUTION"
-    DANGEROUS = "DANGEROUS"
+    SAFE = 0       # Read operations, app opening, status checks (Auto-execute)
+    CAUTION = 1    # Low-impact state changes (Screen lock, clearing background cache)
+    SENSITIVE = 2  # Messages, calls, file deletion (Explicit authorization required)
+    DANGEROUS = 3  # OS destruction, critical process termination (Hard blocked)
 
-@dataclass
-class SafetyResult:
+class SafetyResult(NamedTuple):
     allowed: bool
     risk_level: RiskLevel
     reason: str
     requires_confirmation: bool
-    prompt: Optional[str] = None
+    confirmation_prompt: Optional[str] = None
+    action_id: Optional[str] = None
+
+# Critical OS processes that must never be terminated
+FORBIDDEN_PROCESSES = {
+    "explorer.exe", "explorer", "dwm.exe", "dwm", "csrss.exe", "csrss",
+    "smss.exe", "services.exe", "lsass.exe", "winlogon.exe", "system",
+    "svchost.exe", "registry", "fontdrvhost.exe"
+}
+
+# Critical system directories that must never be deleted
+FORBIDDEN_PATHS = {
+    r"c:\windows", r"c:\windows\system32", r"c:\program files",
+    r"c:\program files (x86)", r"c:\users\default"
+}
 
 class SafetyEngine:
     """
-    Guardrail safety engine for FRIDAY.
-    Evaluates actions before they are executed and handles confirmation for dangerous actions.
+    Evaluates actions against safety guardrails, manages a 30-second TTL
+    pending action queue, and handles user authorization tokens.
     """
-    def __init__(self, confirmation_timeout_seconds: int = 30):
-        self.confirmation_timeout_seconds = confirmation_timeout_seconds
-        self._pending_confirmations: Dict[str, Dict[str, Any]] = {}
+    def __init__(self, default_ttl: float = 30.0):
+        self.default_ttl = default_ttl
+        self._pending: Dict[str, Dict[str, Any]] = {}
 
     def _cleanup_expired(self) -> None:
-        """Removes expired pending confirmations."""
-        current_time = time.time()
-        expired_ids = [
-            action_id for action_id, details in self._pending_confirmations.items()
-            if current_time - details.get("timestamp", 0) > self.confirmation_timeout_seconds
-        ]
-        for action_id in expired_ids:
-            del self._pending_confirmations[action_id]
+        """Purges expired pending actions from the queue."""
+        now = time.time()
+        expired = [aid for aid, item in self._pending.items() if item.get("expires_at", 0) < now]
+        for aid in expired:
+            log.info(f"Pending action {aid} expired and was purged safely.")
+            del self._pending[aid]
 
     def evaluate_action(
-        self, 
-        tool_name: str, 
-        action: str = "", 
-        target: str = "", 
+        self,
+        tool_name: str,
+        action: str = "",
+        target: str = "",
+        message: str = "",
         kwargs: Optional[Dict[str, Any]] = None
     ) -> SafetyResult:
         """
-        Evaluates an action and returns a SafetyResult indicating if it's allowed or needs confirmation.
+        Evaluates a requested action and returns a SafetyResult with risk tier and prompt.
         """
-        if kwargs is None:
-            kwargs = {}
-            
-        action_lower = action.lower()
-        target_lower = target.lower()
+        self._cleanup_expired()
+        kw = kwargs or {}
+        tool = (tool_name or "").strip().lower()
+        act = (action or "").strip().lower()
+        tgt = (target or kw.get("target") or "").strip().lower()
+        msg = (message or kw.get("message") or "").strip()
 
-        # Folder/File deletion
-        if tool_name == "folder_file" and action_lower == "delete":
+        # 1. Critical OS Process Termination (Hard Block)
+        if tool in ("system_control", "open_app") and act in ("close", "kill", "terminate"):
+            for proc in FORBIDDEN_PROCESSES:
+                if proc == tgt or tgt.endswith(proc):
+                    return SafetyResult(
+                        allowed=False,
+                        risk_level=RiskLevel.DANGEROUS,
+                        reason=f"Cannot terminate protected Windows OS process '{tgt}'.",
+                        requires_confirmation=False
+                    )
+
+        # 2. File & Directory Deletion
+        if tool in ("folder_file", "filesystem") and act in ("delete", "remove", "rmdir"):
+            for path in FORBIDDEN_PATHS:
+                if tgt.startswith(path):
+                    return SafetyResult(
+                        allowed=False,
+                        risk_level=RiskLevel.DANGEROUS,
+                        reason=f"Protected system path '{tgt}' cannot be deleted.",
+                        requires_confirmation=False
+                    )
             return SafetyResult(
-                allowed=False,
-                risk_level=RiskLevel.DANGEROUS,
-                reason="File deletion requires explicit confirmation.",
+                allowed=True,
+                risk_level=RiskLevel.SENSITIVE,
+                reason="File/folder deletion is irreversible.",
                 requires_confirmation=True,
-                prompt=f"Sir, this will delete '{target}'. Do you confirm?"
+                confirmation_prompt=f"Sir, this will permanently delete '{target}'. Please confirm if you want me to proceed."
             )
 
-        # System control - core processes
-        if tool_name == "system_control" and action_lower == "close":
-            core_processes = ["explorer.exe", "dwm.exe", "csrss.exe", "system", "svchost.exe", "winlogon.exe"]
-            if any(proc in target_lower for proc in core_processes):
+        # 3. Mobile Outgoing Communications (WhatsApp / SMS / Call)
+        if tool == "phone_control":
+            if act in ("whatsapp", "send_whatsapp", "whatsapp_message", "wa"):
+                recip = target or kw.get("target") or kw.get("number") or "the recipient"
+                clean_preview = f"'{msg}'" if msg else "your message"
                 return SafetyResult(
-                    allowed=False,
-                    risk_level=RiskLevel.DANGEROUS,
-                    reason="Cannot close core Windows system process",
-                    requires_confirmation=False,
-                    prompt=None
-                )
-
-        # Comms and reminders
-        if tool_name == "comms_and_reminders" and action_lower == "send_email":
-            return SafetyResult(
-                allowed=False,
-                risk_level=RiskLevel.CAUTION,
-                reason="Sending emails requires confirmation to prevent accidental messages.",
-                requires_confirmation=True,
-                prompt=f"Sir, you are about to send an email to '{target}'. Should I proceed?"
-            )
-
-        # Shell / CLI execution
-        if tool_name in ("shell", "cli", "run_command"):
-            destructive_keywords = ["rmdir /s /q", "del /f", "format", "reg delete"]
-            command = kwargs.get("command", "") or kwargs.get("CommandLine", "") or action
-            command_lower = command.lower()
-            if any(kw in command_lower for kw in destructive_keywords):
-                return SafetyResult(
-                    allowed=False,
-                    risk_level=RiskLevel.DANGEROUS,
-                    reason="Destructive shell command detected.",
+                    allowed=True,
+                    risk_level=RiskLevel.SENSITIVE,
+                    reason="External communication requires authorization.",
                     requires_confirmation=True,
-                    prompt=f"Sir, this command '{command}' performs a destructive operation. Do you confirm?"
+                    confirmation_prompt=f"Sir, I have prepared the WhatsApp message to {recip}: {clean_preview}. Shall I send it now?"
+                )
+            elif act in ("send_sms", "sms", "text"):
+                recip = target or kw.get("number") or "the recipient"
+                clean_preview = f"'{msg}'" if msg else "your text"
+                return SafetyResult(
+                    allowed=True,
+                    risk_level=RiskLevel.SENSITIVE,
+                    reason="External SMS dispatch requires authorization.",
+                    requires_confirmation=True,
+                    confirmation_prompt=f"Sir, I have prepared the SMS to {recip}: {clean_preview}. Shall I send it?"
+                )
+            elif act in ("call", "dial", "phone_call"):
+                recip = target or kw.get("number") or "the contact"
+                return SafetyResult(
+                    allowed=True,
+                    risk_level=RiskLevel.SENSITIVE,
+                    reason="Outgoing voice call requires authorization.",
+                    requires_confirmation=True,
+                    confirmation_prompt=f"Sir, placing an outgoing call to {recip}. Should I dial?"
                 )
 
-        # Safe defaults
+        # 4. Email Dispatch
+        if tool in ("comms_and_reminders", "system_tools") and act in ("send_email", "email", "mail"):
+            recip = target or kw.get("target") or "the recipient"
+            subj = kw.get("subject", "no subject")
+            return SafetyResult(
+                allowed=True,
+                risk_level=RiskLevel.SENSITIVE,
+                reason="Sending email requires authorization.",
+                requires_confirmation=True,
+                confirmation_prompt=f"Sir, I have prepared the email to {recip} regarding '{subj}'. Shall I send it now?"
+            )
+
+        # Default: All read, navigation, screenshot, and app launch operations are SAFE
         return SafetyResult(
             allowed=True,
             risk_level=RiskLevel.SAFE,
-            reason="Action appears safe.",
+            reason="Standard read-only or reversible operation.",
             requires_confirmation=False
         )
 
-    def register_pending_confirmation(self, action_id: str, details: Dict[str, Any]) -> str:
-        """Registers an action that needs user confirmation."""
+    def register_pending_action(
+        self,
+        tool_name: str,
+        func: Callable,
+        args: tuple = (),
+        kwargs: Optional[dict] = None,
+        description: str = ""
+    ) -> str:
+        """Holds an action in the authorization queue for up to 30 seconds."""
         self._cleanup_expired()
-        
-        details_copy = dict(details)
-        details_copy["timestamp"] = time.time()
-        self._pending_confirmations[action_id] = details_copy
+        action_id = f"act_{uuid.uuid4().hex[:6]}"
+        self._pending[action_id] = {
+            "id": action_id,
+            "tool_name": tool_name,
+            "func": func,
+            "args": args,
+            "kwargs": kwargs or {},
+            "description": description,
+            "created_at": time.time(),
+            "expires_at": time.time() + self.default_ttl
+        }
+        log.info(f"Safety Guard held action {action_id} ('{description}') pending authorization.")
         return action_id
 
-    def confirm_pending_action(self, action_id: str) -> Optional[Dict[str, Any]]:
-        """Confirms and returns the details of a pending action, removing it from pending."""
+    def get_latest_pending(self) -> Optional[Dict[str, Any]]:
+        """Retrieves the most recent pending action if still valid."""
         self._cleanup_expired()
-        if action_id in self._pending_confirmations:
-            details = self._pending_confirmations.pop(action_id)
-            return details
-        return None
-
-    def cancel_pending_action(self, action_id: str) -> None:
-        """Cancels a pending action by removing it from the pending list."""
-        self._cleanup_expired()
-        if action_id in self._pending_confirmations:
-            del self._pending_confirmations[action_id]
-
-    def has_pending_confirmation(self) -> bool:
-        """Returns True if there are any active pending confirmations."""
-        self._cleanup_expired()
-        return len(self._pending_confirmations) > 0
-
-    def get_latest_pending(self) -> Optional[Tuple[str, Dict[str, Any]]]:
-        """Returns the most recent pending confirmation, if any."""
-        self._cleanup_expired()
-        if not self._pending_confirmations:
+        if not self._pending:
             return None
-        
-        # Find the one with the latest timestamp
-        latest_item = max(
-            self._pending_confirmations.items(), 
-            key=lambda item: item[1].get("timestamp", 0)
-        )
-        return latest_item
+        return max(self._pending.values(), key=lambda x: x["created_at"])
 
+    async def execute_pending_async(self, action_id: Optional[str] = None) -> Tuple[bool, str]:
+        """Asynchronously authorizes and executes the held action."""
+        self._cleanup_expired()
+        pending = None
+        if action_id and action_id in self._pending:
+            pending = self._pending.pop(action_id)
+        elif not action_id and self._pending:
+            latest = self.get_latest_pending()
+            if latest:
+                pending = self._pending.pop(latest["id"])
+
+        if not pending:
+            return False, "No pending action found or authorization timed out, Sir."
+
+        import asyncio
+        import inspect
+
+        func = pending["func"]
+        args = pending["args"]
+        kwargs = pending["kwargs"]
+
+        try:
+            if inspect.iscoroutinefunction(func):
+                res = await func(*args, **kwargs)
+            else:
+                res = await asyncio.to_thread(func, *args, **kwargs)
+            return True, str(res)
+        except Exception as e:
+            log.error(f"Error executing confirmed action: {e}")
+            return False, f"Action execution error: {e}"
+
+    def cancel_action(self, action_id: Optional[str] = None) -> str:
+        """Discards a held action."""
+        self._cleanup_expired()
+        if action_id and action_id in self._pending:
+            del self._pending[action_id]
+            return "Action cancelled safely, Sir. No changes were made."
+        elif self._pending:
+            latest = self.get_latest_pending()
+            if latest:
+                del self._pending[latest["id"]]
+                return "Action cancelled safely, Sir. No changes were made."
+        return "No pending actions to cancel, Sir."
+
+    def has_pending(self) -> bool:
+        self._cleanup_expired()
+        return len(self._pending) > 0
+
+# Global Singleton Instance
 safety_guard = SafetyEngine()

@@ -34,11 +34,14 @@ def handle_request(req):
                 },
                 {
                     "name": "phone_tap",
-                    "description": "Tap at coordinates",
+                    "description": "Tap at coordinates (x, y) or tap a UI element by text/name/ID",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
-                        "required": ["x", "y"]
+                        "properties": {
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "element": {"type": "string", "description": "Name or text of element to tap"}
+                        }
                     }
                 },
                 {
@@ -67,33 +70,44 @@ def handle_request(req):
         args = params.get("arguments", {})
         
         try:
-            # Check for adb devices
-            devices = subprocess.run(["adb", "devices"], capture_output=True, text=True)
+            # Check for adb devices using auto-detected adb executable
+            try:
+                from skills.hardware.phone_bridge import _find_adb_executable
+                adb_bin = _find_adb_executable() or "adb"
+            except Exception:
+                adb_bin = "adb"
+
+            devices = subprocess.run([adb_bin, "devices"], capture_output=True, text=True)
             if "device\n" not in devices.stdout and "\tdevice" not in devices.stdout:
                 return {"result": {"error": "No Android device connected via ADB. Please enable USB Debugging or Wireless ADB on port 5555."}}
                 
             if tool_name == "phone_get_battery":
-                res = subprocess.run(["adb", "shell", "dumpsys", "battery"], capture_output=True, text=True)
+                res = subprocess.run([adb_bin, "shell", "dumpsys", "battery"], capture_output=True, text=True)
                 return {"result": {"output": res.stdout}}
             elif tool_name == "phone_get_notifications":
-                res = subprocess.run(["adb", "shell", "dumpsys", "notification", "--noredact"], capture_output=True, text=True)
+                res = subprocess.run([adb_bin, "shell", "dumpsys", "notification", "--noredact"], capture_output=True, text=True)
                 return {"result": {"output": res.stdout[:2000] + "...(truncated)" if len(res.stdout)>2000 else res.stdout}}
             elif tool_name == "phone_launch_app":
                 pkg = args.get("pkg")
-                res = subprocess.run(["adb", "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True)
+                res = subprocess.run([adb_bin, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True)
                 return {"result": {"output": res.stdout}}
             elif tool_name == "phone_tap":
+                element = args.get("element")
+                if element:
+                    from skills.hardware.phone_bridge import phone_tap_semantic
+                    out = phone_tap_semantic(element)
+                    return {"result": {"output": out}}
                 x, y = args.get("x"), args.get("y")
-                subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)])
+                subprocess.run([adb_bin, "shell", "input", "tap", str(x), str(y)])
                 return {"result": {"output": f"Tapped {x}, {y}"}}
             elif tool_name == "phone_type":
                 text = args.get("text")
-                subprocess.run(["adb", "shell", "input", "text", text])
+                subprocess.run([adb_bin, "shell", "input", "text", text])
                 return {"result": {"output": f"Typed '{text}'"}}
             elif tool_name == "phone_take_screenshot":
                 path = args.get("path")
                 with open(path, "wb") as f:
-                    subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=f)
+                    subprocess.run([adb_bin, "exec-out", "screencap", "-p"], stdout=f)
                 return {"result": {"output": f"Saved screenshot to {path}"}}
             else:
                 return {"error": {"code": -32601, "message": "Method not found"}}

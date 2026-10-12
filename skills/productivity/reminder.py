@@ -5,7 +5,10 @@ import sqlite3
 import logging
 from typing import Optional
 from pathlib import Path
-from plyer import notification
+try:
+    from plyer import notification
+except ImportError:
+    notification = None
 
 try:
     from livekit.agents import function_tool, RunContext
@@ -85,11 +88,21 @@ async def _trigger_notification(reminder_id: int, message: str, delay_seconds: f
         await asyncio.sleep(delay_seconds)
 
     try:
-        notification.notify(
-            title="FRIDAY Reminder ⏰",
-            message=message,
-            timeout=10
-        )
+        if notification is not None:
+            notification.notify(
+                title="FRIDAY Reminder ⏰",
+                message=message,
+                timeout=10
+            )
+        else:
+            log.warning(f"Plyer notification module unavailable. Reminder logged: {message}")
+        
+        try:
+            from core.ui_bridge import broadcast_state
+            broadcast_state("speaking", text=f"Reminder: {message}")
+        except Exception:
+            pass
+
         log.info(f"🔔 Reminder triggered: {message}")
         with sqlite3.connect(str(DB_PATH)) as conn:
             conn.execute("UPDATE reminders SET status = 'completed' WHERE id = ?", (reminder_id,))

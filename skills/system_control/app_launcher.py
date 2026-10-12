@@ -63,7 +63,7 @@ def _index_get_startapps() -> Dict[str, Tuple[str, str]]:
     results = {}
     try:
         cmd = 'powershell -NoProfile -Command "Get-StartApps | Select-Object Name, AppID | ConvertTo-Csv -NoTypeInformation"'
-        res = subprocess.run(cmd, capture_output=True, text=True, shell=True, encoding="utf-8", errors="ignore")
+        res = subprocess.run(cmd, capture_output=True, text=True, shell=True, encoding="utf-8", errors="ignore", creationflags=subprocess.CREATE_NO_WINDOW)
         reader = csv.DictReader(io.StringIO(res.stdout))
         for row in reader:
             name = (row.get("Name") or "").strip()

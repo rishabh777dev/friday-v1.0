@@ -77,3 +77,4 @@ class SubAgentRegistry:
 
 # Global instance
 agent_registry = SubAgentRegistry()
+subagent_registry = agent_registry

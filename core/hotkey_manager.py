@@ -94,3 +94,6 @@ class HotkeyManager:
         self._user32.UnregisterHotKey(None, HOTKEY_ID_MUTE)
         self._user32.UnregisterHotKey(None, HOTKEY_ID_DASHBOARD)
         logger.info("Hotkeys unregistered.")
+
+# Global singleton instance
+hotkey_manager = HotkeyManager()

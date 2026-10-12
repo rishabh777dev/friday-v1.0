@@ -170,6 +170,7 @@ data/*.db
 data/*.sqlite
 data/*.sqlite3
 data/client_secret_*.json
+data/phone_screenshots/
 !data/__init__.py
 
 # Node / Electron

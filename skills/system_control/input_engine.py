@@ -138,6 +138,10 @@ def dispatch_system_hotkey(hotkey_str: str) -> str:
         for vk in reversed(vk_codes):
             win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
 
+        # If a standalone Windows key press was dispatched, pause so the Start Menu renders and focuses
+        if vk_codes == [win32con.VK_LWIN] or parts in (["win"], ["windows"]):
+            time.sleep(0.18)
+
         return f"Dispatched hotkey: {hotkey_str}"
     except Exception as e:
         return f"Failed to dispatch hotkey {hotkey_str}: {e}"
