@@ -9,6 +9,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import asyncio
 import ctypes
 import logging
+import ssl
 import threading
 import time
 from datetime import datetime
@@ -362,6 +363,10 @@ async def rtc_session(ctx: agents.JobContext):
     threading.Thread(target=auto_reconnect_saved_wireless_phone, daemon=True).start()
 
     def _warm_vision_client():
+        try:
+            ssl.create_default_context()
+        except Exception:
+            pass
         try:
             from core.vision.screen_engine import get_gemini_client
             get_gemini_client()
@@ -784,6 +789,12 @@ async def rtc_session(ctx: agents.JobContext):
     await ctx.connect()
     if smooth_audio_output is not None:
         smooth_pub_task = asyncio.create_task(smooth_audio_output.start())
+        def _log_audio_task_err(t: asyncio.Task) -> None:
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    log.error(f"🔊 SmoothRoomAudioOutput failed: {exc}", exc_info=exc)
+        smooth_pub_task.add_done_callback(_log_audio_task_err)
 
     print(f"\n{GREEN}{BOLD}✨ FRIDAY IS ONLINE & READY (LiveKit WebRTC + Gemini Live API Active){RESET}\n", flush=True)
     broadcast_state("breathing", text="Online and ready, Sir.")
@@ -852,6 +863,10 @@ async def rtc_session(ctx: agents.JobContext):
             except Exception:
                 pass
         try:
+            await ctx.room.disconnect()
+        except Exception:
+            pass
+        try:
             await mcp_manager.stop_all_servers()
         except Exception:
             pass
@@ -860,4 +875,5 @@ async def rtc_session(ctx: agents.JobContext):
 
 if __name__ == "__main__":
     ensure_ui_bridge_running()
+    broadcast_state("connecting", text="Initializing Voice Engine...")
     agents.cli.run_app(server)

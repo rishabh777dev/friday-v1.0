@@ -11,39 +11,46 @@ from typing import Optional, Dict, Any, Tuple, List
 import win32gui
 import win32api
 import win32con
-import uiautomation as auto
-
-try:
-    auto.Logger.SetLogFile("")
-except Exception:
-    pass
-
 log = logging.getLogger(__name__)
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
-# Control types that are interactive and clickable/focusable (includes search/address bars and web docs)
-INTERACTIVE_CONTROL_TYPES = {
-    auto.ControlType.ButtonControl,
-    auto.ControlType.EditControl,
-    auto.ControlType.ComboBoxControl,
-    auto.ControlType.MenuItemControl,
-    auto.ControlType.TabItemControl,
-    auto.ControlType.CheckBoxControl,
-    auto.ControlType.RadioButtonControl,
-    auto.ControlType.HyperlinkControl,
-    auto.ControlType.ListItemControl,
-    auto.ControlType.TreeItemControl,
-}
+try:
+    import uiautomation as auto
+    try:
+        auto.Logger.SetLogFile("")
+    except Exception:
+        pass
+except ImportError:
+    auto = None
+    log.warning("uiautomation package not installed in current interpreter; falling back to vision/Win32 grounding.")
 
-# Controls preferred when scoring ambiguous UI matches
-PRIORITY_CONTROL_TYPES = {
-    auto.ControlType.EditControl,
-    auto.ControlType.ComboBoxControl,
-    auto.ControlType.ButtonControl,
-    auto.ControlType.HyperlinkControl,
-    auto.ControlType.MenuItemControl,
-    auto.ControlType.TabItemControl,
-}
+# Control types that are interactive and clickable/focusable (includes search/address bars and web docs)
+if auto is not None:
+    INTERACTIVE_CONTROL_TYPES = {
+        auto.ControlType.ButtonControl,
+        auto.ControlType.EditControl,
+        auto.ControlType.ComboBoxControl,
+        auto.ControlType.MenuItemControl,
+        auto.ControlType.TabItemControl,
+        auto.ControlType.CheckBoxControl,
+        auto.ControlType.RadioButtonControl,
+        auto.ControlType.HyperlinkControl,
+        auto.ControlType.ListItemControl,
+        auto.ControlType.TreeItemControl,
+    }
+
+    # Controls preferred when scoring ambiguous UI matches
+    PRIORITY_CONTROL_TYPES = {
+        auto.ControlType.EditControl,
+        auto.ControlType.ComboBoxControl,
+        auto.ControlType.ButtonControl,
+        auto.ControlType.HyperlinkControl,
+        auto.ControlType.MenuItemControl,
+        auto.ControlType.TabItemControl,
+    }
+else:
+    INTERACTIVE_CONTROL_TYPES = set()
+    PRIORITY_CONTROL_TYPES = set()
 
 # Common semantic aliases
 COMMON_BUTTON_ALIASES = {
@@ -71,8 +78,10 @@ def _is_window_cloaked(hwnd: int) -> bool:
         return False
 
 
-def get_active_window_control() -> Optional[auto.WindowControl]:
+def get_active_window_control() -> Optional[Any]:
     """Retrieves UIA WindowControl wrapper for active user window, skipping Friday HUD and cloaked windows."""
+    if auto is None:
+        return None
     try:
         with auto.UIAutomationInitializerInThread():
             hwnd = win32gui.GetForegroundWindow()
@@ -104,6 +113,8 @@ def get_active_window_control() -> Optional[auto.WindowControl]:
 
 def get_browser_address_bar_url(hwnd: Optional[int] = None) -> str:
     """Reads the live browser address bar URL via UIA (< 40ms) without taking a screenshot."""
+    if auto is None:
+        return ""
     try:
         with auto.UIAutomationInitializerInThread():
             root = auto.ControlFromHandle(hwnd) if hwnd else get_active_window_control()
@@ -112,7 +123,7 @@ def get_browser_address_bar_url(hwnd: Optional[int] = None) -> str:
             t0 = time.perf_counter()
             best_url = ""
 
-            def _scan(ctrl: auto.Control, depth: int = 0) -> bool:
+            def _scan(ctrl: Any, depth: int = 0) -> bool:
                 nonlocal best_url
                 if depth > 12 or (time.perf_counter() - t0) > 0.12:
                     return False
@@ -150,13 +161,15 @@ def get_browser_address_bar_url(hwnd: Optional[int] = None) -> str:
 
 def find_interactive_element(
     target_query: str,
-    root_control: Optional[auto.Control] = None,
+    root_control: Optional[Any] = None,
     timeout: float = 0.65
-) -> Optional[auto.Control]:
+) -> Optional[Any]:
     """
     Fast thread-safe UI Automation search across the active window (including browser DOMs & inputs).
     Initializes COM in worker threads and scores interactive controls above passive text labels.
     """
+    if auto is None:
+        return None
     t0 = time.perf_counter()
     query_clean = target_query.strip().lower()
     if not query_clean:
@@ -188,14 +201,14 @@ def find_interactive_element(
             if root_control is None:
                 root_control = get_active_window_control() or auto.GetRootControl()
 
-            best_control: Optional[auto.Control] = None
+            best_control: Optional[Any] = None
             best_score = 0
             try:
                 root_rect = root_control.BoundingRectangle
             except Exception:
                 root_rect = None
 
-            def walker(control: auto.Control, depth: int = 0) -> bool:
+            def walker(control: Any, depth: int = 0) -> bool:
                 nonlocal best_control, best_score
                 if depth > 22 or (time.perf_counter() - t0) > timeout:
                     return False
@@ -262,10 +275,12 @@ def find_interactive_element(
         return None
 
 
-def click_control_center(control: auto.Control) -> Tuple[bool, int, int]:
+def click_control_center(control: Any) -> Tuple[bool, int, int]:
     """
     Snaps cursor and clicks at the physical center of a UIA control (COM-safe on worker threads).
     """
+    if auto is None or control is None:
+        return False, 0, 0
     try:
         with auto.UIAutomationInitializerInThread():
             rect = control.BoundingRectangle
@@ -288,6 +303,8 @@ def find_element_bounds(description: str) -> Optional[Dict[str, Any]]:
     """
     Fast local UIA lookup returning physical center (x, y) and bounding dimensions (w, h).
     """
+    if auto is None:
+        return None
     try:
         with auto.UIAutomationInitializerInThread():
             control = find_interactive_element(description)
@@ -317,6 +334,8 @@ def locate_and_click_control(description: str) -> Tuple[bool, str]:
     Main entry point: Tries ultra-fast local UIA grounding first.
     Returns (success, message).
     """
+    if auto is None:
+        return False, f"Could not find UI control matching '{description}' locally."
     with auto.UIAutomationInitializerInThread():
         control = find_interactive_element(description)
         if control:
