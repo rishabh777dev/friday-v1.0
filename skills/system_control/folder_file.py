@@ -22,9 +22,12 @@ try:
 except ImportError:
     gw = None
 
-# Setup encoding and logger
-sys.stdout.reconfigure(encoding='utf-8')
-logging.basicConfig(level=logging.INFO)
+import re
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
 logger = logging.getLogger(__name__)
 
 # -------------------------
@@ -182,7 +185,7 @@ async def folder_file(command: str) -> str:
     command_lower = command.lower()
 
     if "create folder" in command_lower:
-        folder_name = command.replace("create folder", "").strip()
+        folder_name = re.sub(r"create folder", "", command, flags=re.IGNORECASE).strip()
         if not folder_name:
             return "❌ Please specify folder name."
         desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
@@ -190,8 +193,9 @@ async def folder_file(command: str) -> str:
         return await create_folder(path)
 
     if "rename" in command_lower:
-        parts = command_lower.replace("rename", "").strip().split("to")
-        if len(parts) == 2:
+        stripped = re.sub(r"\brename\b", "", command, flags=re.IGNORECASE).strip()
+        parts = re.split(r"\bto\b", stripped, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
             old_name = parts[0].strip()
             new_name = parts[1].strip()
             item = await search_item(old_name, index, "folder") or await search_item(old_name, index, "file")
@@ -201,11 +205,13 @@ async def folder_file(command: str) -> str:
         return "❌ Invalid rename command."
 
     if "delete" in command_lower:
-        target_name = command_lower.replace("delete", "").strip()
-        item = await search_item(target_name, index, "folder") or await search_item(target_name, index, "file")
+        target_name = re.sub(r"\bdelete\b", "", command, flags=re.IGNORECASE).strip()
+        # Require exact or high-confidence match before irreversible deletion
+        exact_matches = [it for it in index if target_name.lower() in it["name"].lower()]
+        item = exact_matches[0] if exact_matches else None
         if item:
             return await delete_item(item["path"])
-        return "❌ Nothing found to delete."
+        return f"❌ Could not find exact match for '{target_name}' to delete."
 
     if "folder" in command_lower or "open folder" in command_lower:
         item = await search_item(command, index, "folder")

@@ -99,10 +99,16 @@ def refresh_installed_apps_cache():
     elapsed = (time.time() - t0) * 1000
     log.info(f"✅ Dynamically indexed {len(all_apps)} installed Windows applications in {elapsed:.1f}ms (Zero hardcoding)")
 
+_INIT_INDEX_LOCK = threading.Lock()
+
+
 def ensure_cache_initialized():
     global _CACHE_LOADED
-    if not _CACHE_LOADED:
-        refresh_installed_apps_cache()
+    if _CACHE_LOADED:
+        return
+    with _INIT_INDEX_LOCK:
+        if not _CACHE_LOADED:
+            refresh_installed_apps_cache()
 
 def start_background_indexer():
     """Spawns non-blocking background thread to index apps at startup."""
@@ -173,21 +179,14 @@ def launch_application_dynamically(query: str) -> Tuple[bool, str]:
             except Exception as e2:
                 log.warning(f"Failed to launch '{launch_target}': {e2}")
 
-    # Fallback: Try launching directly via command name / executable on PATH
-    try:
-        win32api.ShellExecute(0, "open", query.strip(), None, None, win32con.SW_SHOWNORMAL)
-        return True, f"Launched: {query}"
-    except Exception:
-        pass
+    # Fallback: Direct Win32 PATH check (avoids modal Windows "cannot find" popup on unknown strings)
+    import shutil
+    exe_path = shutil.which(query.strip())
+    if exe_path:
+        try:
+            win32api.ShellExecute(0, "open", exe_path, None, None, win32con.SW_SHOWNORMAL)
+            return True, f"Launched: {query}"
+        except Exception:
+            pass
 
-    # Fallback: Smooth Windows Search Key
-    try:
-        import pyautogui
-        pyautogui.press("win")
-        time.sleep(0.05)
-        pyautogui.typewrite(query)
-        time.sleep(0.05)
-        pyautogui.press("enter")
-        return True, f"Searched and launched: {query}"
-    except Exception as e:
-        return False, f"Could not find or launch application '{query}'"
+    return False, f"Could not find or launch application '{query}'"

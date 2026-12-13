@@ -2,11 +2,16 @@ import logging
 import os
 import smtplib
 import asyncio
+import urllib.parse
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
 from livekit.agents import function_tool, RunContext
 import requests
+try:
+    from duckduckgo_search import DDGS
+except ImportError:
+    DDGS = None
 try:
     from langchain_community.tools import DuckDuckGoSearchRun
 except ImportError:
@@ -20,7 +25,8 @@ async def get_weather(
     Get the current weather for a given city.
     """
     def _fetch_weather():
-        response = requests.get(f"https://wttr.in/{city}?format=3", timeout=5)
+        encoded_city = urllib.parse.quote(city.strip())
+        response = requests.get(f"https://wttr.in/{encoded_city}?format=3", timeout=6)
         if response.status_code == 200:
             return response.text.strip()
         return f"Could not retrieve weather for {city}."
@@ -41,7 +47,14 @@ async def search_web(
     Search the web using DuckDuckGo.
     """
     def _search():
-        return DuckDuckGoSearchRun().run(tool_input=query)
+        if DDGS is not None:
+            with DDGS() as ddgs:
+                hits = list(ddgs.text(query, max_results=4))
+            if hits:
+                return "\n".join(f"- {h.get('title', '')}: {h.get('body', '')} ({h.get('href', '')})" for h in hits)
+        if DuckDuckGoSearchRun is not None:
+            return DuckDuckGoSearchRun().run(tool_input=query)
+        return "Web search backend unavailable."
 
     try:
         results = await asyncio.to_thread(_search)

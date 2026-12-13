@@ -822,9 +822,10 @@ Instructions:
 OTP: <exact_code>
 3. If no OTP is present, do not include the OTP line."""
 
-        models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        from core.vision.screen_engine import VISION_MODELS
         response = None
-        for m in models_to_try:
+        last_err = None
+        for m in VISION_MODELS:
             try:
                 response = client.models.generate_content(
                     model=m,
@@ -837,11 +838,13 @@ OTP: <exact_code>
                 if response and response.text:
                     break
             except Exception as e:
-                log.debug(f"Phone vision attempt with {m} failed: {e}")
+                log.warning(f"Phone vision attempt with {m} failed: {e}")
+                last_err = e
                 continue
 
         if not response or not response.text:
-            return "Sir, I captured your phone screen but was unable to process the visual stream."
+            err_hint = f" ({str(last_err)[:80]})" if last_err else ""
+            return f"Unable to analyze phone screen{err_hint}"
 
         raw_analysis = response.text.strip()
 

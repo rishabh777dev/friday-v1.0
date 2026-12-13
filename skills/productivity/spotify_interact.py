@@ -54,10 +54,10 @@ else:
     sp = None
 
 def _send_media_key(vk_code: int):
-    """Dispatches hardware media keys instantly in < 1ms."""
+    """Dispatches hardware media keys safely using SendInput."""
     try:
-        win32api.keybd_event(vk_code, 0, 0, 0)
-        win32api.keybd_event(vk_code, 0, win32con.KEYEVENTF_KEYUP, 0)
+        from skills.system_control.input_engine import _make_vk_input, _send_input_events
+        _send_input_events([_make_vk_input(vk_code, keyup=False), _make_vk_input(vk_code, keyup=True)])
     except Exception as e:
         log.warning(f"Failed to dispatch media key {vk_code}: {e}")
 
@@ -66,12 +66,16 @@ async def _api_call(func, *args, **kwargs):
     if not sp or spotify_api_disabled:
         return None
     try:
-        return await asyncio.to_thread(func, *args, **kwargs)
+        res = await asyncio.to_thread(func, *args, **kwargs)
+        # Spotipy PUT/POST playback endpoints return None on HTTP 204 success — return True sentinel so callers know API succeeded!
+        return True if res is None else res
     except Exception as e:
         err_msg = str(e).lower()
         if "403" in err_msg or "premium" in err_msg:
             spotify_api_disabled = True
             log.info("Spotify API requires manual auth/premium. Using Windows media controller.")
+        else:
+            log.debug(f"Spotify Web API call {getattr(func, '__name__', func)} failed: {e}")
         return None
 
 async def _get_best_device_id():
@@ -132,90 +136,51 @@ async def spotify_volume(context: RunContext = None, volume_percent: int = 50) -
             return f"Volume set to {vol}%"
     return f"Media volume request dispatched for {vol}%"
 
-def _activate_spotify_window():
-    import win32gui
-    import win32con
-    spotify_hwnd = None
-    def enum_cb(hwnd, _):
-        nonlocal spotify_hwnd
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd).lower()
-            if "spotify" in title:
-                spotify_hwnd = hwnd
-        return True
+def _activate_spotify_window() -> bool:
+    """Focuses real Spotify desktop window (spotify.exe), avoiding browser tabs or cloaked windows."""
     try:
-        win32gui.EnumWindows(enum_cb, None)
-        if spotify_hwnd:
-            win32gui.ShowWindow(spotify_hwnd, win32con.SW_RESTORE)
-            win32gui.SetForegroundWindow(spotify_hwnd)
-            return True
+        from skills.system_control.window_manager import _match_windows_by_query, unlock_and_set_foreground
+        matches = [
+            w for w in _match_windows_by_query("spotify", include_minimized=True)
+            if w.get("exe", "").lower() == "spotify.exe"
+        ]
+        if matches:
+            return unlock_and_set_foreground(matches[0]["hwnd"])
     except Exception:
         pass
     return False
 
-def _human_spotify_play(query: str):
-    import win32clipboard
-    import win32api
-    import win32con
+def _human_spotify_play(query: str) -> str:
     import time
-    
-    # 1. Open Spotify / bring to focus
-    subprocess.Popen('start spotify:', shell=True)
-    time.sleep(0.35)
+    import urllib.parse
+    from skills.system_control.input_engine import dispatch_system_hotkey, _send_input_events, _make_vk_input
+
+    if not _activate_spotify_window():
+        subprocess.Popen("start spotify:", shell=True)
+        for _ in range(18):
+            time.sleep(0.2)
+            if _activate_spotify_window():
+                break
+
+    # Direct Spotify URI search is faster and cleaner than simulating raw Ctrl+K if Spotify is responsive,
+    # while falling back gracefully to Search + focus + play.
+    subprocess.Popen(f'start "" "spotify:search:{urllib.parse.quote(query)}"', shell=True)
+    time.sleep(0.75)
     _activate_spotify_window()
-    time.sleep(0.15)
+    time.sleep(0.25)
 
-    # 2. Press Ctrl + K (Spotify Search)
-    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-    win32api.keybd_event(ord('K'), 0, 0, 0)
-    time.sleep(0.03)
-    win32api.keybd_event(ord('K'), 0, win32con.KEYEVENTF_KEYUP, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-    time.sleep(0.2)
-
-    # 3. Paste Song Name into Search
-    pasted = False
-    try:
-        win32clipboard.OpenClipboard()
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardText(query, win32clipboard.CF_UNICODETEXT)
-        win32clipboard.CloseClipboard()
-
-        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-        win32api.keybd_event(ord('V'), 0, 0, 0)
-        time.sleep(0.03)
-        win32api.keybd_event(ord('V'), 0, win32con.KEYEVENTF_KEYUP, 0)
-        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-        pasted = True
-    except Exception:
-        pass
-
-    if not pasted:
-        try:
-            import pyautogui
-            pyautogui.write(query, interval=0.01)
-        except Exception:
-            pass
-
-    time.sleep(0.4)
-
-    # 4. Press Enter to submit search
-    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    time.sleep(0.03)
-    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-    
-    time.sleep(0.3)
-    # 5. Press Down Arrow to highlight top track, then Shift+Enter to immediately trigger playback
-    win32api.keybd_event(win32con.VK_DOWN, 0, 0, 0)
-    time.sleep(0.03)
-    win32api.keybd_event(win32con.VK_DOWN, 0, win32con.KEYEVENTF_KEYUP, 0)
+    # Focus top result & play via Enter / Down + Shift+Enter
+    dispatch_system_hotkey("ctrl+k")
+    time.sleep(0.18)
+    from skills.system_control.input_engine import type_text_direct
+    type_text_direct(query)
+    time.sleep(0.45)
+    dispatch_system_hotkey("enter")
+    time.sleep(0.35)
+    _send_input_events([_make_vk_input(win32con.VK_DOWN, False), _make_vk_input(win32con.VK_DOWN, True)])
     time.sleep(0.1)
-
-    win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
-    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    time.sleep(0.03)
-    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-    win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
+    dispatch_system_hotkey("shift+enter")
+    return f"Playing '{query}' on Spotify."
 
 async def spotify_search_play(context: RunContext = None, query: str = "") -> str:
     """Search and play a specific song, artist, album, or playlist on Spotify."""
@@ -225,7 +190,7 @@ async def spotify_search_play(context: RunContext = None, query: str = "") -> st
 
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.search, q=clean_q, limit=1, type="track,playlist,album")
-        if res:
+        if isinstance(res, dict):
             tracks = res.get("tracks", {}).get("items", [])
             playlists = res.get("playlists", {}).get("items", [])
             dev_id = await _get_best_device_id()
@@ -235,36 +200,26 @@ async def spotify_search_play(context: RunContext = None, query: str = "") -> st
                 t_uri = track.get("uri")
                 t_name = track.get("name")
                 artists = ", ".join([a["name"] for a in track.get("artists", [])])
-                try:
-                    if dev_id:
-                        await _api_call(sp.start_playback, device_id=dev_id, uris=[t_uri])
-                    else:
-                        await _api_call(sp.start_playback, uris=[t_uri])
+                ok = await (_api_call(sp.start_playback, device_id=dev_id, uris=[t_uri]) if dev_id else _api_call(sp.start_playback, uris=[t_uri]))
+                if ok:
                     return f"Playing '{t_name}' by {artists} on Spotify."
-                except Exception:
-                    pass
 
             if playlists:
                 pl = playlists[0]
                 pl_uri = pl.get("uri")
                 pl_name = pl.get("name")
-                try:
-                    if dev_id:
-                        await _api_call(sp.start_playback, device_id=dev_id, context_uri=pl_uri)
-                    else:
-                        await _api_call(sp.start_playback, context_uri=pl_uri)
+                ok = await (_api_call(sp.start_playback, device_id=dev_id, context_uri=pl_uri) if dev_id else _api_call(sp.start_playback, context_uri=pl_uri))
+                if ok:
                     return f"Playing playlist '{pl_name}' on Spotify."
-                except Exception:
-                    pass
 
     # Windows native Spotify Desktop Search & Auto-Play Sequence
     try:
-        await asyncio.to_thread(_human_spotify_play, clean_q)
-        return f"Playing '{clean_q}' on Spotify."
+        return await asyncio.to_thread(_human_spotify_play, clean_q)
     except Exception:
+        import urllib.parse
         import webbrowser
-        webbrowser.open(f"https://open.spotify.com/search/{clean_q}")
-        return f"Opened search for '{clean_q}' on Spotify."
+        webbrowser.open(f"https://open.spotify.com/search/{urllib.parse.quote(clean_q)}")
+        return f"Opened search for '{clean_q}' on Spotify web."
 
 async def spotify_queue(context: RunContext = None, query: str = "") -> str:
     """Add a specific track to the Spotify playback queue."""
@@ -272,29 +227,24 @@ async def spotify_queue(context: RunContext = None, query: str = "") -> str:
         return "Please specify what song to add to queue."
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.search, q=query, limit=1, type="track")
-        if res and res.get("tracks", {}).get("items"):
+        if isinstance(res, dict) and res.get("tracks", {}).get("items"):
             track = res["tracks"]["items"][0]
             t_uri = track.get("uri")
             t_name = track.get("name")
             dev_id = await _get_best_device_id()
-            if dev_id:
-                await _api_call(sp.add_to_queue, t_uri, device_id=dev_id)
-            else:
-                await _api_call(sp.add_to_queue, t_uri)
-            return f"Added '{t_name}' to your Spotify queue."
-    return f"Queue command processed for '{query}'."
+            ok = await (_api_call(sp.add_to_queue, t_uri, device_id=dev_id) if dev_id else _api_call(sp.add_to_queue, t_uri))
+            if ok:
+                return f"Added '{t_name}' to your Spotify queue."
+    return "Could not queue track via Spotify API (no active Spotify Connect device or OAuth token)."
 
 async def spotify_shuffle(context: RunContext = None, state: bool = True) -> str:
     """Toggle or set shuffle mode (on/off)."""
     if sp and not spotify_api_disabled:
         dev_id = await _get_best_device_id()
-        if dev_id:
-            await _api_call(sp.shuffle, state, device_id=dev_id)
-        else:
-            await _api_call(sp.shuffle, state)
-        status = "on" if state else "off"
-        return f"Spotify shuffle is now {status}."
-    return f"Shuffle set to {'on' if state else 'off'}."
+        ok = await (_api_call(sp.shuffle, state, device_id=dev_id) if dev_id else _api_call(sp.shuffle, state))
+        if ok:
+            return f"Spotify shuffle is now {'on' if state else 'off'}."
+    return "Could not change Spotify shuffle (Spotify API not connected)."
 
 async def spotify_repeat(context: RunContext = None, mode: str = "context") -> str:
     """Set repeat mode ('track', 'context', or 'off')."""
@@ -308,65 +258,61 @@ async def spotify_repeat(context: RunContext = None, mode: str = "context") -> s
 
     if sp and not spotify_api_disabled:
         dev_id = await _get_best_device_id()
-        if dev_id:
-            await _api_call(sp.repeat, repeat_state, device_id=dev_id)
-        else:
-            await _api_call(sp.repeat, repeat_state)
-        return f"Repeat mode set to '{repeat_state}'."
-    return f"Repeat set to '{repeat_state}'."
+        ok = await (_api_call(sp.repeat, repeat_state, device_id=dev_id) if dev_id else _api_call(sp.repeat, repeat_state))
+        if ok:
+            return f"Repeat mode set to '{repeat_state}'."
+    return "Could not change Spotify repeat mode (Spotify API not connected)."
 
 async def spotify_like_song(context: RunContext = None) -> str:
     """Save/like the currently playing track to Your Library."""
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.current_playback)
-        if res and res.get("item"):
+        if isinstance(res, dict) and res.get("item"):
             t_id = res["item"].get("id")
             t_name = res["item"].get("name")
-            if t_id:
-                await _api_call(sp.current_user_saved_tracks_add, tracks=[t_id])
+            if t_id and await _api_call(sp.current_user_saved_tracks_add, tracks=[t_id]):
                 return f"Saved '{t_name}' to your Liked Songs on Spotify!"
-    return "Saved current track to your Spotify Library."
+    return "Could not save track (Spotify API not connected)."
 
 async def spotify_unlike_song(context: RunContext = None) -> str:
     """Remove the currently playing track from Liked Songs."""
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.current_playback)
-        if res and res.get("item"):
+        if isinstance(res, dict) and res.get("item"):
             t_id = res["item"].get("id")
             t_name = res["item"].get("name")
-            if t_id:
-                await _api_call(sp.current_user_saved_tracks_delete, tracks=[t_id])
+            if t_id and await _api_call(sp.current_user_saved_tracks_delete, tracks=[t_id]):
                 return f"Removed '{t_name}' from your Liked Songs."
-    return "Removed track from Liked Songs."
+    return "Could not remove track from Liked Songs (Spotify API not connected)."
 
 async def spotify_seek(context: RunContext = None, seconds: int = 30) -> str:
     """Seek/jump forward or backward in the track."""
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.current_playback)
-        if res and "progress_ms" in res:
+        if isinstance(res, dict) and "progress_ms" in res:
             curr_ms = res["progress_ms"]
             new_pos = max(0, curr_ms + int(seconds * 1000))
-            await _api_call(sp.seek_track, new_pos)
-            return f"Seeked {seconds:+d} seconds."
-    return f"Seeked {seconds:+d}s."
+            if await _api_call(sp.seek_track, new_pos):
+                return f"Seeked {seconds:+d} seconds."
+    return "Could not seek track (Spotify API not connected)."
 
 async def spotify_get_current(context: RunContext = None) -> str:
     """Get currently playing track info."""
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.current_playback)
-        if res and res.get("item"):
+        if isinstance(res, dict) and res.get("item"):
             track = res["item"]["name"]
             artists = ", ".join([a["name"] for a in res["item"]["artists"]])
             album = res["item"].get("album", {}).get("name", "")
             return f"Currently playing '{track}' by {artists} (Album: {album})."
-    return "Media playback active."
+    return "Spotify API track info unavailable (playback controlled via local desktop/media keys)."
 
 async def spotify_create_playlist(context: RunContext = None, name: str = "FRIDAY Favorites") -> str:
     """Create a new playlist."""
     if sp and not spotify_api_disabled:
         res = await _api_call(sp.current_user)
-        if res and "id" in res:
+        if isinstance(res, dict) and "id" in res:
             pl = await _api_call(sp.user_playlist_create, res["id"], name, public=True)
-            if pl and "external_urls" in pl:
+            if isinstance(pl, dict) and "external_urls" in pl:
                 return f"Created playlist '{name}': {pl['external_urls'].get('spotify')}"
-    return f"Created playlist '{name}'."
+    return "Could not create playlist (Spotify API not connected)."

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 from livekit.agents import function_tool, RunContext
@@ -76,8 +77,20 @@ async def diagnose_system_status(context: RunContext) -> str:
     Run self-diagnostics to check system health, network, database integrity, credentials status, and error logs.
     """
     try:
-        diag = reflexion_engine.run_system_diagnostics()
-        return f"Diagnostics Report:\n- Status: {diag['status']}\n- Network: {diag['checks']['network']}\n- Database: {diag['checks']['memory_database']}\n- Recent Tool Failures: {diag['checks']['recent_tool_failures']}"
+        diag = await asyncio.to_thread(reflexion_engine.run_system_diagnostics)
+        err_notes = ""
+        recent = diag["checks"].get("recent_errors") or []
+        if recent:
+            err_notes = "\n- Recent Errors: " + "; ".join(
+                f"{r.get('tool_name')}: {str(r.get('error_message') or '')[:80]}" for r in recent
+            )
+        return (
+            f"Diagnostics Report:\n"
+            f"- Status: {diag['status']}\n"
+            f"- Network: {diag['checks']['network']}\n"
+            f"- Database: {diag['checks']['memory_database']}\n"
+            f"- Recent Tool Failures: {diag['checks']['recent_tool_failures']}{err_notes}"
+        )
     except Exception as e:
         return f"Diagnostics failed: {e}"
 

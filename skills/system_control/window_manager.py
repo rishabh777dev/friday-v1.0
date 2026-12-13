@@ -26,14 +26,23 @@ CANONICAL_APP_MAPPINGS = {
     "edge": {"exes": ["msedge.exe"], "title_kw": ["microsoft edge"]},
     "msedge": {"exes": ["msedge.exe"], "title_kw": ["microsoft edge"]},
     "microsoft edge": {"exes": ["msedge.exe"], "title_kw": ["microsoft edge"]},
+    "opera": {"exes": ["opera.exe", "opera_gx.exe"], "title_kw": ["opera"]},
+    "opera gx": {"exes": ["opera.exe", "opera_gx.exe"], "title_kw": ["opera gx", "opera"]},
+    "opera browser": {"exes": ["opera.exe", "opera_gx.exe"], "title_kw": ["opera"]},
     "chrome": {"exes": ["chrome.exe"], "title_kw": ["google chrome", "chrome"]},
     "google chrome": {"exes": ["chrome.exe"], "title_kw": ["google chrome"]},
     "brave": {"exes": ["brave.exe"], "title_kw": ["brave"]},
     "firefox": {"exes": ["firefox.exe"], "title_kw": ["firefox", "mozilla firefox"]},
-    "whatsapp": {"exes": ["whatsapp.exe"], "title_kw": ["whatsapp"]},
+    "vivaldi": {"exes": ["vivaldi.exe"], "title_kw": ["vivaldi"]},
+    "arc": {"exes": ["arc.exe"], "title_kw": ["arc"]},
+    "whatsapp": {"exes": ["whatsapp.exe", "whatsapp.root.exe"], "title_kw": ["whatsapp"]},
     "spotify": {"exes": ["spotify.exe"], "title_kw": ["spotify"]},
     "code": {"exes": ["code.exe"], "title_kw": ["visual studio code", "vscode"]},
     "vscode": {"exes": ["code.exe"], "title_kw": ["visual studio code", "vscode"]},
+    "cursor": {"exes": ["cursor.exe"], "title_kw": ["cursor"]},
+    "windsurf": {"exes": ["windsurf.exe"], "title_kw": ["windsurf"]},
+    "obsidian": {"exes": ["obsidian.exe"], "title_kw": ["obsidian"]},
+    "antigravity": {"exes": ["antigravity.exe"], "title_kw": ["antigravity"]},
     "terminal": {"exes": ["windowsterminal.exe", "wt.exe", "cmd.exe", "powershell.exe"], "title_kw": ["terminal", "powershell", "cmd"]},
     "powershell": {"exes": ["powershell.exe", "pwsh.exe"], "title_kw": ["powershell"]},
     "cmd": {"exes": ["cmd.exe"], "title_kw": ["command prompt", "cmd.exe"]},
@@ -47,12 +56,12 @@ user32 = ctypes.windll.user32
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 def _ensure_input_desktop():
-    """Ensures thread is attached to the user's interactive display desktop."""
+    """Ensures thread is attached to the user's interactive display desktop without leaking handles."""
     try:
         h_input = user32.OpenInputDesktop(0, False, 0x01FF)
         if h_input:
             user32.SetThreadDesktop(h_input)
-            return h_input
+            user32.CloseDesktop(h_input)
     except Exception as e:
         log.debug(f"Input desktop note: {e}")
     return None
@@ -206,20 +215,29 @@ def unlock_and_set_foreground(hwnd: int) -> bool:
         else:
             user32.ShowWindow(hwnd, win32con.SW_SHOW)
 
-        # 4. Tap Alt key to reset Windows focus-stealing timer
-        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
-        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        # 4. Bring to top and activate WITHOUT tapping Alt (tapping VK_MENU opens app menu bars & steals input focus)
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
 
-        # 5. Bring to top, activate, and switch
-        win32gui.BringWindowToTop(hwnd)
-        win32gui.SetForegroundWindow(hwnd)
-        user32.SwitchToThisWindow(hwnd, True)
-        return True
+        if user32.GetForegroundWindow() != hwnd:
+            try:
+                user32.SwitchToThisWindow(hwnd, True)
+            except Exception:
+                pass
+            time.sleep(0.03)
+
+        return user32.GetForegroundWindow() == hwnd or win32gui.IsWindowVisible(hwnd)
     except Exception as e:
         log.warning(f"unlock_and_set_foreground note: {e}")
         try:
             user32.SwitchToThisWindow(hwnd, True)
-            return True
+            return user32.GetForegroundWindow() == hwnd
         except Exception:
             return False
     finally:
@@ -235,119 +253,135 @@ def unlock_and_set_foreground(hwnd: int) -> bool:
             except Exception:
                 pass
 
+def _match_windows_by_query(query: str, include_minimized: bool = True) -> List[Dict[str, Any]]:
+    """Matches windows safely with canonical exe priority, avoiding embedded runtimes and Friday HUD."""
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    windows = [
+        w for w in list_open_windows(include_minimized=include_minimized)
+        if "friday dynamic island" not in (w.get("title") or "").lower()
+    ]
+    if q in CANONICAL_APP_MAPPINGS:
+        mapping = CANONICAL_APP_MAPPINGS[q]
+        exe_hits = [w for w in windows if w["exe"].lower() in mapping["exes"]]
+        if exe_hits:
+            return exe_hits
+        kw_hits = [
+            w for w in windows
+            if w["exe"].lower() not in EMBEDDED_RUNTIME_BLACKLIST
+            and any(kw in w["title"].lower() for kw in mapping["title_kw"])
+        ]
+        if kw_hits:
+            return kw_hits
+
+    exact_hits = [
+        w for w in windows
+        if q == w["title"].lower() or (w["exe"].lower() not in EMBEDDED_RUNTIME_BLACKLIST and q == w["exe"].lower())
+    ]
+    if exact_hits:
+        return exact_hits
+
+    pattern = re.compile(r"\b" + re.escape(q) + r"\b", re.IGNORECASE)
+    word_hits = [w for w in windows if pattern.search(w["title"])]
+    if word_hits:
+        return word_hits
+
+    if len(q) >= 3:
+        return [
+            w for w in windows
+            if q in w["title"].lower()
+            or (len(q) >= 4 and w["exe"].lower() not in EMBEDDED_RUNTIME_BLACKLIST and q in w["exe"].lower())
+        ]
+    return []
+
+
+def _top_non_hud_window(include_minimized: bool = False) -> Optional[Dict[str, Any]]:
+    hwnd = user32.GetForegroundWindow()
+    if hwnd and user32.IsWindow(hwnd):
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if title and "friday dynamic island" not in title.lower():
+            return {"hwnd": hwnd, "title": title}
+    for w in list_open_windows(include_minimized=include_minimized):
+        if "friday dynamic island" not in (w.get("title") or "").lower():
+            return w
+    return None
+
+
 def focus_window(query: str) -> str:
     """
-    Finds a window matching query and brings it to front in <2ms using bulletproof Win32 unlock.
-    Uses canonical mappings and runtime blacklists to prevent cross-process collisions
-    (e.g., prevents 'edge' from matching WhatsApp's msedgewebview2.exe).
+    Finds a window matching query and brings it to front in <2ms using Win32 focus unlock.
+    Uses canonical exe mappings and runtime blacklists to prevent cross-process collisions.
     """
-    q = query.strip().lower()
+    q = query.strip()
     if not q:
         return "Please specify which window to focus."
 
-    windows = list_open_windows(include_minimized=True)
-    target = None
-
-    # Tier 1: Canonical App Mapping
-    if q in CANONICAL_APP_MAPPINGS:
-        mapping = CANONICAL_APP_MAPPINGS[q]
-        for w in windows:
-            exe_lower = w["exe"].lower()
-            title_lower = w["title"].lower()
-            if exe_lower in mapping["exes"] or any(kw in title_lower for kw in mapping["title_kw"]):
-                target = w
-                break
-
-    # Tier 2: Exact Match on Title or Exe (excluding blacklisted runtimes)
-    if not target:
-        for w in windows:
-            title_lower = w["title"].lower()
-            exe_lower = w["exe"].lower()
-            if q == title_lower:
-                target = w
-                break
-            if exe_lower not in EMBEDDED_RUNTIME_BLACKLIST and q == exe_lower:
-                target = w
-                break
-
-    # Tier 3: Word boundary match on Title
-    if not target:
-        pattern = re.compile(r"\b" + re.escape(q) + r"\b", re.IGNORECASE)
-        for w in windows:
-            if pattern.search(w["title"]):
-                target = w
-                break
-
-    # Tier 4: Substring match on Title (if query >= 3 chars) or non-blacklisted Exe (if query >= 4 chars)
-    if not target and len(q) >= 3:
-        for w in windows:
-            if q in w["title"].lower():
-                target = w
-                break
-            if len(q) >= 4 and w["exe"].lower() not in EMBEDDED_RUNTIME_BLACKLIST and q in w["exe"].lower():
-                target = w
-                break
-
-    if not target:
+    matches = _match_windows_by_query(q, include_minimized=True)
+    if not matches:
         return f"No open window found matching '{query}'."
 
+    target = matches[0]
     hwnd = target["hwnd"]
     success = unlock_and_set_foreground(hwnd)
     if success:
         return f"Focused '{target['title']}' ({target['exe']})."
-    else:
-        return f"Failed to focus '{target['title']}'."
+    return f"Failed to focus '{target['title']}'."
 
 def minimize_window(query: str = "") -> str:
-    """Minimizes the target window or active window if no query provided."""
+    """Minimizes the target window or active non-HUD user window if no query provided."""
     if not query.strip():
-        hwnd = win32gui.GetForegroundWindow()
-        if hwnd:
-            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-            return "Active window minimized."
+        top = _top_non_hud_window(include_minimized=False)
+        if top and top.get("hwnd"):
+            win32gui.ShowWindow(top["hwnd"], win32con.SW_MINIMIZE)
+            return f"Minimized '{top['title']}'."
         return "No active window to minimize."
 
-    windows = list_open_windows(include_minimized=False)
-    q = query.strip().lower()
-    for w in windows:
-        if q in w["title"].lower() or q in w["exe"].lower():
-            win32gui.ShowWindow(w["hwnd"], win32con.SW_MINIMIZE)
-            return f"Minimized '{w['title']}'."
+    matches = _match_windows_by_query(query, include_minimized=False)
+    if matches:
+        w = matches[0]
+        win32gui.ShowWindow(w["hwnd"], win32con.SW_MINIMIZE)
+        return f"Minimized '{w['title']}'."
     return f"No visible window found matching '{query}'."
 
 def maximize_window(query: str = "") -> str:
-    """Maximizes the target window or active window if no query provided."""
+    """Maximizes the target window or active non-HUD user window if no query provided."""
     if not query.strip():
-        hwnd = win32gui.GetForegroundWindow()
-        if hwnd:
-            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
-            return "Active window maximized."
+        top = _top_non_hud_window(include_minimized=False)
+        if top and top.get("hwnd"):
+            win32gui.ShowWindow(top["hwnd"], win32con.SW_MAXIMIZE)
+            return f"Maximized '{top['title']}'."
         return "No active window to maximize."
 
-    windows = list_open_windows(include_minimized=True)
-    q = query.strip().lower()
-    for w in windows:
-        if q in w["title"].lower() or q in w["exe"].lower():
-            hwnd = w["hwnd"]
-            if win32gui.IsIconic(hwnd):
-                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
-            user32.SwitchToThisWindow(hwnd, True)
-            return f"Maximized '{w['title']}'."
+    matches = _match_windows_by_query(query, include_minimized=True)
+    if matches:
+        w = matches[0]
+        hwnd = w["hwnd"]
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+        unlock_and_set_foreground(hwnd)
+        return f"Maximized '{w['title']}'."
     return f"No window found matching '{query}'."
 
-def close_window(query: str) -> str:
-    """Closes window matching query."""
-    q = query.strip().lower()
+def close_window(query: str = "") -> str:
+    """Closes window matching query, or only the active non-HUD user window when query is empty."""
+    q = query.strip()
     if not q:
-        return "Please specify which window to close."
+        top = _top_non_hud_window(include_minimized=False)
+        if top and top.get("hwnd"):
+            win32gui.PostMessage(top["hwnd"], win32con.WM_CLOSE, 0, 0)
+            return f"Closed '{top['title']}'."
+        return "No active window found to close."
 
-    windows = list_open_windows(include_minimized=True)
+    matches = _match_windows_by_query(q, include_minimized=True)
     closed = []
-    for w in windows:
-        if (q in w["title"].lower() or q in w["exe"].lower()) and "friday" not in w["title"].lower():
-            win32gui.PostMessage(w["hwnd"], win32con.WM_CLOSE, 0, 0)
-            closed.append(w["title"])
+    for w in matches:
+        t_low = (w.get("title") or "").lower()
+        if "friday dynamic island" in t_low:
+            continue
+        win32gui.PostMessage(w["hwnd"], win32con.WM_CLOSE, 0, 0)
+        closed.append(w["title"])
 
     if closed:
         return f"Closed {len(closed)} window(s): {', '.join(closed[:2])}."
@@ -407,17 +441,17 @@ def execute_gesture(gesture: str) -> str:
         return f"Gesture failed: {e}"
 
 def get_window_summary_text() -> str:
-    """Returns a concise 1-line summary of open desktop apps for dynamic system context."""
+    """Returns a concise summary of open desktop apps for live system context."""
     active = get_active_window()
-    windows = list_open_windows(include_minimized=True)
-    
+    windows = [w for w in list_open_windows(include_minimized=True) if "friday dynamic island" not in (w.get("title") or "").lower()]
+
     apps_list = []
-    for w in windows[:8]:
-        name = w['title']
-        if len(name) > 25:
-            name = name[:22] + "..."
-        status = f"({w['state']})" if w['state'] != 'visible' else ""
+    for w in windows[:10]:
+        name = w["title"]
+        if len(name) > 42:
+            name = name[:39] + "..."
+        status = f"({w['state']})" if w["state"] != "visible" else ""
         apps_list.append(f"{name} {status}".strip())
-        
-    active_str = f"{active['title']} [{active['exe']}]" if active['hwnd'] else "None"
+
+    active_str = f"{active['title']} [{active['exe']}]" if active["hwnd"] else "None"
     return f"Active Window: {active_str} | Open Windows ({len(windows)}): {', '.join(apps_list)}"

@@ -33,55 +33,15 @@ def human_windows_launch(query: str) -> str:
     # 2. Paced pause for Windows Start Menu to render and focus search box
     time.sleep(0.18)
 
-    # 3. Paste query directly into Windows Start search (instant < 2ms)
-    pasted = False
-    old_clipboard = None
-    try:
-        win32clipboard.OpenClipboard()
-        try:
-            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
-                old_clipboard = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
-        except Exception:
-            pass
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardText(clean_q, win32clipboard.CF_UNICODETEXT)
-        win32clipboard.CloseClipboard()
-
-        # Send Ctrl+V
-        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-        win32api.keybd_event(ord('V'), 0, 0, 0)
-        time.sleep(0.02)
-        win32api.keybd_event(ord('V'), 0, win32con.KEYEVENTF_KEYUP, 0)
-        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-        pasted = True
-    except Exception as e:
-        log.debug(f"Clipboard paste fallback: {e}")
-
-    if not pasted:
-        # Fallback to direct key typing
-        try:
-            import pyautogui
-            pyautogui.write(clean_q, interval=0.015)
-        except Exception:
-            pass
+    # 3. Inject query using reliable SendInput / clipboard restore via input_engine
+    from .input_engine import type_text_direct, dispatch_system_hotkey
+    type_text_direct(clean_q)
 
     # 4. Paced pause for Windows Search indexing to select the top application match
-    time.sleep(0.25)
+    time.sleep(0.32)
 
     # 5. Press Enter to launch
-    win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-    time.sleep(0.02)
-    win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-    
-    if pasted and old_clipboard is not None:
-        try:
-            time.sleep(0.15)
-            win32clipboard.OpenClipboard()
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardText(old_clipboard, win32clipboard.CF_UNICODETEXT)
-            win32clipboard.CloseClipboard()
-        except Exception as e:
-            log.debug(f"Clipboard restore fallback: {e}")
+    dispatch_system_hotkey("enter")
 
     return f"Opened and focused '{clean_q}' via Windows Start"
 
@@ -91,7 +51,8 @@ SINGLE_INSTANCE_APPS = {
     "telegram", "signal"
 }
 BROWSER_APPS = {
-    "chrome", "google chrome", "msedge", "edge", "microsoft edge", "brave", "firefox"
+    "chrome", "google chrome", "msedge", "edge", "microsoft edge",
+    "brave", "firefox", "opera", "opera gx", "opera browser", "vivaldi", "arc"
 }
 
 def hybrid_launch(query: str) -> str:
@@ -151,41 +112,6 @@ async def close_app(context: RunContext, app_title: str) -> str:
     if not app_title:
         return "Please specify which window to close."
     
-    title_kw = app_title.lower().strip()
-    closed_any = False
-
-    def _close_enum():
-        nonlocal closed_any
-        def enum_cb(hwnd, _):
-            nonlocal closed_any
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd).lower()
-                clean_title = title.replace("\u200b", "").replace("\ufeff", "").strip()
-                if "friday" in clean_title:
-                    return True
-
-                matched = False
-                if title_kw in clean_title:
-                    matched = True
-                else:
-                    # Match owning process name (e.g. chrome.exe, brave.exe, spotify.exe, msedge.exe)
-                    try:
-                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                        if pid:
-                            proc = psutil.Process(pid)
-                            proc_name = proc.name().lower()
-                            if title_kw in proc_name or title_kw in proc_name.replace(".exe", ""):
-                                matched = True
-                    except Exception:
-                        pass
-
-                if matched:
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                    closed_any = True
-            return True
-        win32gui.EnumWindows(enum_cb, None)
-
-    await asyncio.to_thread(_close_enum)
-    if closed_any:
-        return f"Closed window matching '{app_title}'"
-    return f"No active window found matching '{app_title}'"
+    from .window_manager import close_window
+    res = await asyncio.to_thread(close_window, app_title)
+    return res
