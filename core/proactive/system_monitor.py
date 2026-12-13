@@ -1,3 +1,4 @@
+import os
 import asyncio
 import logging
 import psutil
@@ -20,9 +21,10 @@ class SystemMonitor:
         cpu_usage = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         
-        # Disk usage (assuming C: or root)
+        # Disk usage (Windows OS drive fallback to '/')
         try:
-            disk = psutil.disk_usage('/')
+            os_drive = os.environ.get("SystemDrive", "C:") + os.sep if os.name == "nt" else "/"
+            disk = psutil.disk_usage(os_drive)
             disk_percent = disk.percent
         except Exception:
             disk_percent = 0.0
@@ -86,7 +88,7 @@ class SystemMonitor:
         
         while self._is_monitoring:
             try:
-                snapshot = self.get_system_snapshot()
+                snapshot = await asyncio.to_thread(self.get_system_snapshot)
                 self._analyze_anomalies(snapshot)
             except asyncio.CancelledError:
                 break
@@ -127,7 +129,7 @@ class SystemMonitor:
             )
 
         # RAM > 85%
-        if snapshot["ram_percent"] > 85.0:
+        if snapshot["ram_percent"] > 92.0:
             ram = int(snapshot["ram_percent"])
             self._generate_alert(
                 "warning",

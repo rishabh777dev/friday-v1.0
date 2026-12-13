@@ -229,8 +229,8 @@ ai-first: true
                 break
 
         if not dest_file:
-            # Note doesn't exist yet, save as new
-            return self.save_note(title=title, content=update_content, note_type="note", folder="notes")
+            # Note doesn't exist yet, save as new inside valid vault folder
+            return self.save_note(title=title, content=update_content, note_type="note", folder="daily")
 
         today = datetime.now().strftime("%Y-%m-%d")
         try:

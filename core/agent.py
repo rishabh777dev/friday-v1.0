@@ -7,13 +7,20 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 import asyncio
+import ctypes
 import logging
 import threading
 import time
 from datetime import datetime
-import numpy as np
-import websockets
 from dotenv import load_dotenv
+
+try:
+    ctypes.WinDLL("user32", use_last_error=True).SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
 
 # Add project root to sys.path
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +30,8 @@ if project_root not in sys.path:
 load_dotenv()
 
 from livekit import agents, rtc
-from livekit.agents import AgentServer, AgentSession, Agent, room_io
+from livekit.agents import AgentServer, AgentSession, Agent, cli, room_io, utils
+from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 from livekit.plugins import google
 try:
     from livekit.plugins import noise_cancellation
@@ -33,26 +41,28 @@ from google.genai import types
 
 # Core engines & Prompts
 from core.memory.memory_manager import memory_engine
-from core.reflexion.reflexion_engine import reflexion_engine
-from prompts.instructions import AGENT_INSTRUCTION, SESSION_INSTRUCTION, build_hermes_instruction
-from skills.system_control.window_manager import get_window_summary_text
+from prompts.instructions import AGENT_INSTRUCTION, build_hermes_instruction
+from core.live_context import live_context, get_extra_context_blocks
 from core.mcp.mcp_client import mcp_manager
 from core.diagnostic_logger import log_user_turn, log_agent_turn, BOLD, GREEN, CYAN, MAGENTA, RESET
 
-# 12 Consolidated High-Speed Tool Routers
+# Consolidated High-Speed Tool Routers
 from core.unified_tools import (
-    get_datetime, screen_awareness, screen_action,
-    system_control, media_control, browser_control,
+    get_datetime, screen_awareness, screen_action, screen_draw,
+    system_control, media_control, browser_control, search_web,
     memory_control, comms_and_reminders, phone_control,
     confirm_action, cancel_action,
     window_control, second_brain, mcp_control
 )
 
-from core.ui_bridge import ensure_ui_bridge_running, broadcast_state, broadcast_audio_level
+from core.ui_bridge import (
+    ensure_ui_bridge_running, broadcast_state,
+    broadcast_command, broadcast_transcript, register_ui_action_handler,
+    is_tool_running, broadcast_screen_clear, get_ui_config
+)
 from skills.system_control.app_launcher import start_background_indexer
 from skills.hardware.phone_bridge import auto_reconnect_saved_wireless_phone, get_phone_call_state
 from core.state_machine import state_machine
-from core.system_one_reflex import system_one_reflex
 from core.proactive.observer import ProactiveObserver
 from core.hotkey_manager import hotkey_manager
 import re
@@ -80,6 +90,9 @@ def _is_ambient_ivr(text: str) -> bool:
 # Patterns for closing corporate filler taglines to scrub from output
 FILLER_ENDING_PATTERNS = [
     r"[,\.]?\s*(?:is there\s+)?anything else\b.*?\??$",
+    r"[,\.]?\s*need anything else\b.*?\??$",
+    r"[,\.]?\s*want me to\b.*?\??$",
+    r"[,\.]?\s*(?:should|shall) i (?:try|check|do|go)\b.*?\??$",
     r"[,\.]?\s*what would you like\b.*?\??$",
     r"[,\.]?\s*how can i (?:assist|help)\b.*?\??$",
     r"[,\.]?\s*is there anything you need\b.*?\??$",
@@ -91,7 +104,6 @@ FILLER_ENDING_PATTERNS = [
     r"[,\.]?\s*what should we\b.*?\??$",
 ]
 
-# Patterns for chatty standby promises to scrub from output
 STANDBY_CHATTER_PATTERNS = [
     r"(?:i will|i'?ll)\s+(?:be (?:here|on standby|right here)|stay quiet|keep quiet|be quiet)[^.]*\.?",
     r"(?:whenever|when)\s+you\s+(?:need|call)\s+me\b[^.]*\.?",
@@ -100,24 +112,37 @@ STANDBY_CHATTER_PATTERNS = [
 ]
 
 def _scrub_agent_text(content: str) -> str:
-    """Defense-in-depth: removes raw tool syntax, closing customer-service filler, and chatty standby promises."""
-    # 1. Strip raw markdown tool calls
-    cleaned = re.sub(r"```[\w]*\s*(?:system_control|window_control|phone_control|browser_control|media_control)[^`]*```", "", content, flags=re.DOTALL)
-    cleaned = re.sub(r"`(?:system_control|window_control|phone_control|browser_control|media_control|get_datetime)[^`]*`", "", cleaned)
-    # 2. Strip closing filler questions
+    """Defense-in-depth: removes raw tool syntax, closing filler, and chatty standby promises."""
+    cleaned = re.sub(r"```[\w]*\s*(?:system_control|window_control|phone_control|browser_control|media_control|screen_draw)[^`]*```", "", content, flags=re.DOTALL)
+    cleaned = re.sub(r"`(?:system_control|window_control|phone_control|browser_control|media_control|get_datetime|screen_draw)[^`]*`", "", cleaned)
     for pattern in FILLER_ENDING_PATTERNS:
         cleaned = re.sub(pattern, ".", cleaned, flags=re.IGNORECASE).strip()
-    # 3. Strip chatty standby promises
     for pattern in STANDBY_CHATTER_PATTERNS:
         cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE).strip()
-    # 4. Clean up residual double spaces or duplicated punctuation
     cleaned = re.sub(r"\s+\.", ".", cleaned)
     cleaned = re.sub(r"\.+", ".", cleaned)
     return cleaned.strip()
 
+def _extract_item_text(content) -> str:
+    """Extracts plain text from livekit ChatMessage.content (str or list[ChatContent])."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif hasattr(p, "text") and getattr(p, "text"):
+                parts.append(str(getattr(p, "text")))
+            elif isinstance(p, dict) and p.get("text"):
+                parts.append(str(p["text"]))
+        return " ".join(parts).strip()
+    if hasattr(content, "text") and getattr(content, "text"):
+        return str(getattr(content, "text")).strip()
+    return ""
+
 # Voice Standby & Wake-Up Command Patterns
 def _normalize_speech_text(text: str) -> str:
-    """Normalizes speech recognition text by stripping punctuation and normalizing apostrophes."""
     t = text.lower().replace("'", "").replace("’", "")
     t = re.sub(r"[^\w\s]", " ", t)
     return " ".join(t.split())
@@ -141,17 +166,14 @@ WAKE_PHRASES = [
 ]
 
 def _is_privacy_command(text: str) -> bool:
-    """Checks if the user explicitly ordered Friday to enter hard privacy mode (shut up / chup)."""
     norm = _normalize_speech_text(text)
     return any(p in norm for p in PRIVACY_PHRASES)
 
 def _is_standby_command(text: str) -> bool:
-    """Checks if the user explicitly ordered Friday to enter standby / observer mode."""
     norm = _normalize_speech_text(text)
     return any(p in norm for p in STANDBY_PHRASES)
 
 def _is_wake_command(text: str) -> bool:
-    """Checks if the user explicitly ordered Friday to wake up / resume."""
     norm = _normalize_speech_text(text)
     return any(p in norm for p in WAKE_PHRASES)
 
@@ -159,18 +181,21 @@ def _learn_user_preference_passively(text: str) -> None:
     """Passively detects and records user preferences, relationships, and contacts into the Cortex Graph."""
     try:
         lower = text.lower().strip()
-        # 1. Contact phone number pattern: "[name]'s number/phone is [digits]" or "phone for [name] is [digits]"
-        contact_match = re.search(r"(\b[A-Za-z]+(?:\s+[A-Za-z]+)?\b)(?:'s|\s+is)?\s+(?:phone|number|contact|mobile|whatsapp)(?:\s+is|\s*:)?\s*([+\d\s-]{10,15})", lower)
+        contact_match = re.search(r"([A-Za-z]+(?:\s+[A-Za-z]+)?)(?:'s|\s+is)?\s+(?:phone|number|contact|mobile|whatsapp)(?:\s+is|\s*:)?\s*([+\d\s-]{10,15})", lower)
         if contact_match:
-            c_name = contact_match.group(1).strip().capitalize()
+            raw_name = contact_match.group(1).strip()
+            noise_prefixes = ("my friend ", "my brother ", "my sister ", "save ", "store ", "add ", "remember ", "the ")
+            for npref in noise_prefixes:
+                if raw_name.startswith(npref):
+                    raw_name = raw_name[len(npref):].strip()
+            c_name = " ".join(w.capitalize() for w in raw_name.split())
             raw_digits = re.sub(r"[^\d+]", "", contact_match.group(2))
-            if len(raw_digits) >= 10:
+            if c_name and len(raw_digits) >= 10:
                 memory_engine.upsert_entity(c_name, "person", attributes={"phone": raw_digits})
                 memory_engine.link_entities("Rishi", "KNOWS", c_name, context=f"Phone: {raw_digits}")
                 log.info(f"🧠 Passively absorbed contact in Cortex Graph: {c_name} -> {raw_digits}")
                 return
 
-        # 2. Relationship pattern: "[name] is my [friend/brother/sister/colleague/partner/mentor]"
         rel_match = re.search(r"(\b[A-Za-z]+)\s+is\s+my\s+(friend|brother|sister|colleague|partner|mentor|roommate|boss|cousin)", lower)
         if rel_match:
             person = rel_match.group(1).strip().capitalize()
@@ -180,7 +205,6 @@ def _learn_user_preference_passively(text: str) -> None:
             log.info(f"🧠 Passively linked relation in Cortex Graph: Rishi ──[{relation}_OF]──► {person}")
             return
 
-        # 3. Direct favorite pattern: "my favourite/favorite <category> is <item>"
         fav_match = re.search(r"my favou?rite\s+([\w\s]+?)\s+(?:is|are)\s+([\w\s'-]+)", lower)
         if fav_match:
             category = fav_match.group(1).strip()
@@ -189,29 +213,21 @@ def _learn_user_preference_passively(text: str) -> None:
             log.info(f"🧠 Passively absorbed preference: favorite {category} -> {item}")
             return
 
-        # 4. Direct correction pattern: "not X, Y is my favourite/favorite" or "not X, Y"
-        corr_match = re.search(r"not\s+([\w\s]+?)[,.]\s*([\w\s'-]+?)\s+is my favou?rite", lower)
+        corr_match = re.search(r"not\s+([\w\s]+?)[,.]\s*([\w\s'-]+?)\s+is my favou?rite(?:\s+([\w\s]+))?", lower)
         if corr_match:
             item = corr_match.group(2).strip()
-            memory_engine.remember_fact("preference", "favorite", item)
-            log.info(f"🧠 Passively absorbed correction preference -> {item}")
+            cat = (corr_match.group(3) or "item").strip()
+            memory_engine.remember_fact("preference", f"favorite {cat}", item)
+            log.info(f"🧠 Passively absorbed correction preference: favorite {cat} -> {item}")
             return
     except Exception as e:
         log.debug(f"Passive memory absorption note: {e}")
 
 class Assistant(Agent):
-    def __init__(self) -> None:
-        dynamic_memory = memory_engine.get_dynamic_context_summary()
-        win_summary = get_window_summary_text()
-        combined_instructions = build_hermes_instruction(
-            active_window_summary=win_summary,
-            dynamic_memory=dynamic_memory
-        )
-
-        # Official Gemini Live API RealtimeModel Configuration for Gemini 3.1:
+    def __init__(self, combined_instructions: str, voice_name: str = "Aoede") -> None:
         model = google.realtime.RealtimeModel(
             model="gemini-3.1-flash-live-preview",
-            voice="Aoede",
+            voice=voice_name or "Aoede",
             temperature=0.6,
             instructions=combined_instructions,
             modalities=[types.Modality.AUDIO],
@@ -224,9 +240,11 @@ class Assistant(Agent):
                 get_datetime,
                 screen_awareness,
                 screen_action,
+                screen_draw,
                 system_control,
                 media_control,
                 browser_control,
+                search_web,
                 memory_control,
                 comms_and_reminders,
                 phone_control,
@@ -239,117 +257,294 @@ class Assistant(Agent):
         )
 
     async def realtime_audio_output_node(self, audio, model_settings):
-        """Hardware-level audio output gate: physically drops all frames from Gemini when in Standby or Privacy mode."""
+        """Hardware-level audio output gate: drops frames when in Standby or Privacy mode."""
         async for frame in audio:
             if state_machine.is_silent:
                 continue
             yield frame
 
-async def _find_local_audio_track(room: rtc.Room, timeout: float = 3.0):
-    deadline = asyncio.get_running_loop().time() + timeout
-    while True:
-        participant = getattr(room, "local_participant", None)
-        if participant is not None:
-            tracks = getattr(participant, "tracks", None) or []
-            if tracks:
-                publication = tracks[0]
-                track = getattr(publication, "track", None)
-                if track is not None:
-                    return track
-                if hasattr(publication, "audio_track"):
-                    return getattr(publication, "audio_track")
-        if asyncio.get_running_loop().time() > deadline:
-            return None
-        await asyncio.sleep(0.1)
-
-# Audio Activity & UI State Monitor
 last_interaction_time = time.monotonic()
 
-async def audio_level_monitor(room: rtc.Room):
-    """Throttled audio monitor for real-time waveform & speech state visualization."""
-    global last_interaction_time
-    track = await _find_local_audio_track(room)
-    if track is None:
+class SmoothRoomAudioOutput(_ParticipantAudioOutput):
+    """WebRTC audio publisher tuned for bursty realtime PCM streams (VERY_HIGH 48kHz Opus, 64kbps, 800ms buffer, fixed 20ms frames)."""
+
+    def __init__(self, room: rtc.Room, *, queue_size_ms: int = 800) -> None:
+        pub_opts = rtc.TrackPublishOptions(
+            source=rtc.TrackSource.SOURCE_MICROPHONE,
+            dtx=False,
+            red=True,
+        )
+        pub_opts.audio_encoding.max_bitrate = 64000
+        super().__init__(
+            room,
+            sample_rate=48000,
+            num_channels=1,
+            track_publish_options=pub_opts,
+            track_name="roomio_audio",
+        )
+        # Accept upstream sample rates directly so we control VERY_HIGH SoX resampling here
+        self._sample_rate = None
+        self._hq_resampler: rtc.AudioResampler | None = None
+        self._hq_input_rate: int | None = None
+        self._hq_input_channels: int | None = None
+
+        # Replace default 200ms progressive buffer with 800ms Opus-aligned 20ms pacing
+        try:
+            self._audio_source._ffi_handle.dispose()
+        except Exception:
+            pass
+        self._audio_source = rtc.AudioSource(48000, 1, queue_size_ms=queue_size_ms)
+        self._audio_bstream = utils.audio.AudioByteStream(
+            48000,
+            1,
+            samples_per_channel=48000 // 50,
+            progressive=False,
+        )
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        if frame.sample_rate != 48000 or frame.num_channels != 1:
+            if (
+                self._hq_resampler is None
+                or self._hq_input_rate != frame.sample_rate
+                or self._hq_input_channels != frame.num_channels
+            ):
+                self._hq_resampler = rtc.AudioResampler(
+                    input_rate=frame.sample_rate,
+                    output_rate=48000,
+                    num_channels=1,
+                    quality=rtc.AudioResamplerQuality.HIGH,
+                )
+                self._hq_input_rate = frame.sample_rate
+                self._hq_input_channels = frame.num_channels
+            for rf in self._hq_resampler.push(frame):
+                await super().capture_frame(rf)
+            return
+        await super().capture_frame(frame)
+
+    def flush(self) -> None:
+        if self._hq_resampler is not None:
+            for rf in self._hq_resampler.flush():
+                for f in self._audio_bstream.push(rf.data):
+                    self._audio_buf.send_nowait(f)
+                    self._pushed_duration += f.duration
+            self._hq_resampler = None
+            self._hq_input_rate = None
+            self._hq_input_channels = None
+        super().flush()
+
+    def clear_buffer(self) -> None:
+        self._hq_resampler = None
+        self._hq_input_rate = None
+        self._hq_input_channels = None
+        super().clear_buffer()
+
+def _safe_generate_reply(session: AgentSession, spoken_prompt: str) -> None:
+    """Safely instructs Gemini Live RealtimeModel to speak a short line (replaces unsupported session.say)."""
+    if state_machine.is_silent:
         return
-
     try:
-        audio_stream = rtc.AudioStream(track)
-        last_broadcast_time = 0.0
-        min_interval = 0.033  # ~30 FPS throttle
-
-        async for audio_frame in audio_stream:
-            try:
-                now = time.monotonic()
-                audio_data = np.frombuffer(audio_frame.data, dtype=np.int16)
-                if audio_data.size == 0:
-                    continue
-
-                # Throttled UI Audio Level & Speech Activity Monitor
-                if now - last_broadcast_time < min_interval:
-                    continue
-                last_broadcast_time = now
-
-                rms = np.sqrt(np.mean(audio_data.astype(np.float64) ** 2))
-                normalized_rms = min(max(rms / 5000.0, 0.0), 1.0)
-                broadcast_audio_level(normalized_rms)
-                if normalized_rms > 0.06:
-                    last_interaction_time = now
-            except Exception:
-                continue
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        pass
+        session.generate_reply(instructions=spoken_prompt)
+    except Exception as e:
+        log.debug(f"Reply dispatch notice: {e}")
 
 server = AgentServer()
 
 @server.rtc_session()
 async def rtc_session(ctx: agents.JobContext):
     global last_interaction_time
+    session_loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
     ensure_ui_bridge_running()
     start_background_indexer()
-    asyncio.create_task(mcp_manager.start_all_servers())
+    if not mcp_manager.processes:
+        asyncio.create_task(mcp_manager.start_all_servers())
     threading.Thread(target=auto_reconnect_saved_wireless_phone, daemon=True).start()
+
+    def _warm_vision_client():
+        try:
+            from core.vision.screen_engine import get_gemini_client
+            get_gemini_client()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_vision_client, daemon=True).start()
+
+    try:
+        from skills.productivity.reminder import resume_pending_reminders
+        await asyncio.to_thread(resume_pending_reminders)
+    except Exception as e:
+        log.debug(f"Reminder recovery: {e}")
+
     last_interaction_time = time.monotonic()
 
-    session = AgentSession()
-
-    # Proactive Health & Hardware Observer (CPU, RAM, Battery, Context-Aware Alerts)
     proactive_observer = ProactiveObserver()
+
+    def _prepare_instructions() -> tuple[str, tuple]:
+        ui_cfg = get_ui_config()
+        writing_ctx = ui_cfg.get("writingContext", "concise")
+        dynamic_memory = memory_engine.get_dynamic_context_summary()
+        snap = live_context.collect_sync(proactive_observer=proactive_observer)
+        extra = get_extra_context_blocks(state_machine=state_machine, proactive_observer=proactive_observer)
+        text = build_hermes_instruction(
+            active_window_summary=snap.get("summary", ""),
+            dynamic_memory=dynamic_memory,
+            live_context_extra=extra,
+            writing_context=writing_ctx,
+        )
+        sig = (
+            snap.get("hwnd", 0),
+            snap.get("title", ""),
+            snap.get("url", ""),
+            writing_ctx,
+            len(state_machine.get_ambient_notes()),
+            len(getattr(proactive_observer, "_pending_alerts", [])),
+        )
+        return text, sig
+
+    combined_instructions, last_ctx_sig = await asyncio.to_thread(_prepare_instructions)
+    initial_voice = str(get_ui_config().get("selectedVoice") or "Aoede")
+    assistant_agent = await asyncio.to_thread(Assistant, combined_instructions, initial_voice)
+    last_voice_choice = initial_voice
+
+    session = AgentSession(
+        max_tool_steps=8,
+        turn_handling={
+            "interruption": {
+                "resume_false_interruption": False,
+                "min_duration": 0.65,
+            }
+        }
+    )
+
     def _on_proactive_alert(msg: str):
         if state_machine.is_active and not state_machine.is_silent:
             log.info(f"📢 [PROACTIVE OBSERVER] Alert triggered: {msg}")
-            try:
-                session.say(f"Sir, {msg}")
-                broadcast_state("speaking")
-            except Exception as e:
-                log.warning(f"Could not announce proactive alert: {e}")
+            broadcast_state("speaking", text=f"Alert: {msg}")
+            broadcast_transcript("assistant", f"Alert: {msg}")
+            session_loop.call_soon_threadsafe(
+                _safe_generate_reply,
+                session,
+                f"Concise alert to Sir in 1 sentence: {msg}"
+            )
         else:
             log.debug(f"🔇 [PROACTIVE OBSERVER] Alert suppressed due to silent mode: {msg}")
 
     asyncio.create_task(proactive_observer.start(_on_proactive_alert))
 
-    # Global System Hotkeys (Ctrl+Shift+Space for Privacy Mute, Ctrl+Shift+D for HUD toggle)
-    def _on_hotkey_toggle_mute():
-        if state_machine.is_muted:
-            state_machine.unmute()
-            log.info("⚡ [HOTKEY] Unmuted via Ctrl+Shift+Space. Resuming active mode.")
-            broadcast_state("breathing")
-            try:
-                session.say("I'm back online, Sir.")
-            except Exception:
-                pass
+    # Bidirectional AGUI action handler (controls triggered from Electron Notch Card)
+    def _on_ui_action(payload: dict):
+        nonlocal last_voice_choice
+        act = (payload.get("action") or "").lower()
+        if payload.get("type") == "ui_config":
+            cfg = payload.get("config") or {}
+            log.info(f"⚙️ [AGUI] Applied live UI config: {list(cfg.keys())}")
+            new_voice = str(cfg.get("selectedVoice") or last_voice_choice)
+            if new_voice and new_voice != last_voice_choice:
+                last_voice_choice = new_voice
+
+                def _apply_voice_on_loop(target_voice: str):
+                    try:
+                        try:
+                            session.interrupt()
+                        except Exception:
+                            pass
+                        # Work around livekit-plugins-google shared _opts mutation bug:
+                        # call update_options directly on active RealtimeSessions before RealtimeModel._opts mutates
+                        active_sessions = set(getattr(assistant_agent.llm, "_sessions", ()) or ())
+                        try:
+                            rt_sess = assistant_agent.realtime_llm_session
+                            if rt_sess is not None:
+                                active_sessions.add(rt_sess)
+                        except Exception:
+                            pass
+                        triggered = False
+                        for rt_s in active_sessions:
+                            if hasattr(rt_s, "update_options"):
+                                rt_s.update_options(voice=target_voice)
+                                triggered = True
+                        if not triggered and hasattr(assistant_agent.llm, "update_options"):
+                            assistant_agent.llm.update_options(voice=target_voice)
+                        broadcast_state("breathing", text=f"Voice switched to {target_voice}")
+                        log.info(f"🎙️ [AGUI] Applied live voice switch to '{target_voice}' (restarting Gemini session)")
+                    except Exception as ve:
+                        log.warning(f"Voice update error: {ve}")
+
+                session_loop.call_soon_threadsafe(_apply_voice_on_loop, new_voice)
+            return
+        if act == "toggle_mute":
+            session_loop.call_soon_threadsafe(_toggle_mute_on_loop)
+        elif act == "clear_drawings":
+            broadcast_screen_clear()
+        elif act == "user_text":
+            txt = str(payload.get("text") or "").strip()
+            if txt:
+                def _dispatch_text_turn():
+                    global last_interaction_time
+                    last_interaction_time = time.monotonic()
+                    if state_machine.is_silent:
+                        state_machine.unmute()
+                    log_user_turn(txt)
+                    broadcast_transcript("user", txt)
+                    state_machine.set_last_user_query(txt)
+                    if not is_tool_running():
+                        broadcast_state("solving", text=txt)
+                    try:
+                        session.generate_reply(user_input=txt, input_modality="text")
+                    except Exception as ge:
+                        log.warning(f"Text command dispatch note: {ge}")
+                session_loop.call_soon_threadsafe(_dispatch_text_turn)
+        elif act == "inspect_screen":
+            async def _inspect():
+                from core.vision.screen_engine import analyze_screen_with_vision
+                broadcast_state("searching", tool="Scanning Screen")
+                summary = await analyze_screen_with_vision("Summarize what is on screen right now.", active_window_only=True)
+                broadcast_transcript("assistant", summary)
+                broadcast_state("breathing", text=summary[:120])
+            session_loop.call_soon_threadsafe(lambda: asyncio.create_task(_inspect()))
+        elif act == "glide_cursor":
+            from skills.system_control.input_engine import glide_mouse_to, _get_primary_screen_size
+            def _demo_glide():
+                sw, sh = _get_primary_screen_size()
+                glide_mouse_to(sw // 2, sh // 2, int(get_ui_config().get("cursorGlideSpeed", 500) or 500))
+            threading.Thread(target=_demo_glide, daemon=True).start()
+
+    register_ui_action_handler(_on_ui_action)
+
+    def _resume_active_with_summary(source_label: str = "wake"):
+        ambient_notes = state_machine.get_ambient_notes()
+        pending_alerts = proactive_observer.get_pending_alerts()
+        state_machine.unmute()
+        broadcast_state("breathing", text="I'm here, Sir.")
+        if ambient_notes or pending_alerts:
+            log.info(f"⚡ [{source_label}] Resumed with {len(ambient_notes)} ambient notes & {len(pending_alerts)} queued alerts.")
+            note_ctx = "; ".join(ambient_notes[-4:]) if ambient_notes else ""
+            alert_ctx = "; ".join(a.get("message", "") for a in pending_alerts[-3:]) if pending_alerts else ""
+            prompt = (
+                "Sir just woke you back up. Reply concisely in 1 short sentence confirming you're online"
+                + (f" and briefly mention what was noted: {note_ctx}" if note_ctx else "")
+                + (f" (Alert queued: {alert_ctx})" if alert_ctx else "")
+            )
+            _safe_generate_reply(session, prompt)
+        else:
+            _safe_generate_reply(session, "Confirm briefly in 3 words: I'm here, Sir.")
+
+    def _toggle_mute_on_loop():
+        if state_machine.is_muted or state_machine.is_standby:
+            _resume_active_with_summary("HOTKEY/UI")
         else:
             try:
                 session.interrupt()
             except Exception:
                 pass
             state_machine.mute()
-            broadcast_state("muted")
-            log.info("🔒 [HOTKEY] Muted via Ctrl+Shift+Space. Hard Privacy active.")
+            broadcast_state("muted", text="Privacy Mode active")
+            log.info("🔒 [HOTKEY/UI] Muted. Hard Privacy active.")
+
+    def _on_hotkey_toggle_mute():
+        session_loop.call_soon_threadsafe(_toggle_mute_on_loop)
 
     def _on_hotkey_toggle_dashboard():
-        from core.ui_bridge import broadcast_command
         log.info("🖥️ [HOTKEY] Toggled HUD via Ctrl+Shift+D.")
         broadcast_command("toggle_visibility")
 
@@ -358,24 +553,25 @@ async def rtc_session(ctx: agents.JobContext):
     except Exception as e:
         log.warning(f"Could not start HotkeyManager: {e}")
 
-    # Attach LiveKit Events for Real-Time Terminal Transcripts & Dynamic Island
+    # LiveKit Events -> Authoritative UI Bridge Sync
     current_agent_st = "idle"
     current_user_st = "idle"
 
     def _sync_ui():
         global last_interaction_time
-        # 1. Speaking takes absolute priority so user gets visual feedback when Friday acknowledges
-        if current_agent_st == "speaking":
-            last_interaction_time = time.monotonic()
-            broadcast_state("speaking")
-            return
         if state_machine.is_muted:
             broadcast_state("muted")
             return
         if state_machine.is_standby:
             broadcast_state("standby")
             return
-        if current_agent_st == "thinking":
+        if is_tool_running():
+            # Never overwrite an active tool pill badge with idle/solving flashes
+            return
+        if current_agent_st == "speaking":
+            last_interaction_time = time.monotonic()
+            broadcast_state("speaking")
+        elif current_agent_st == "thinking":
             last_interaction_time = time.monotonic()
             broadcast_state("solving")
         elif current_user_st == "speaking":
@@ -387,176 +583,159 @@ async def rtc_session(ctx: agents.JobContext):
     @session.on("agent_state_changed")
     def on_agent_state(event):
         nonlocal current_agent_st
+        prev_st = current_agent_st
         current_agent_st = getattr(event, "new_state", "idle")
         if state_machine.is_silent and current_agent_st == "speaking":
-            # Safety Interceptor: If model attempts rogue speech while in silent mode, force interrupt immediately
             try:
                 session.interrupt()
             except Exception:
                 pass
+        elif current_agent_st == "speaking" and prev_st != "speaking" and not state_machine.is_silent:
+            broadcast_command("board_resume")
         _sync_ui()
 
     @session.on("user_state_changed")
     def on_user_state(event):
         nonlocal current_user_st
         current_user_st = getattr(event, "new_state", "idle")
+        if current_user_st == "speaking" and current_agent_st == "speaking":
+            broadcast_command("board_pause")
+        elif current_user_st != "speaking" and current_agent_st == "speaking" and not state_machine.is_silent:
+            broadcast_command("board_resume")
         _sync_ui()
+
+    last_final_user_text = ""
 
     @session.on("user_input_transcribed")
     def on_user_input(event):
         global last_interaction_time
+        nonlocal last_final_user_text
         last_interaction_time = time.monotonic()
         text = getattr(event, "transcript", "")
         is_final = getattr(event, "is_final", True)
-        if is_final and text and text.strip():
-            text_clean = text.strip()
+        if not text or not text.strip():
+            return
+        text_clean = text.strip()
 
-            # 1. Ambient IVR filter (automated phone messages like 'आप जिस व्यक्ति')
-            if _is_ambient_ivr(text_clean):
-                log.info(f"🔇 [AUDIO GATE] Filtered ambient phone IVR announcement: '{text_clean[:40]}...'")
-                try:
-                    session.clear_user_turn()
-                except Exception:
-                    pass
-                return
+        # Run instant local hard-gating even on partial transcripts so silent/IVR commands stop speech cleanly
+        if _is_ambient_ivr(text_clean):
+            if is_final:
+                log.info(f"🔇 [AUDIO GATE] Filtered ambient phone IVR: '{text_clean[:40]}...'")
+            try:
+                session.clear_user_turn()
+            except Exception:
+                pass
+            return
 
-            # 2. Check if currently in Hard Privacy (MUTED) mode
-            if state_machine.is_muted:
-                if _is_wake_command(text_clean):
-                    state_machine.unmute()
-                    log.info(f"⚡ [PRIVACY] Wake command detected: '{text_clean}'. Resuming active mode.")
-                    broadcast_state("breathing")
-                    session.say("I'm here, Sir.")
-                    return
-                else:
-                    # User is talking on a confidential phone call or speaking to someone in the room
-                    log.debug(f"🔇 [PRIVACY] Dropped background speech during privacy mode: '{text_clean[:40]}...'")
-                    try:
-                        session.interrupt()
-                    except Exception:
-                        pass
-                    try:
-                        session.clear_user_turn()
-                    except Exception:
-                        pass
-                    return
-
-            # 3. Check if currently in Stark Lab Observer (STANDBY) mode
-            if state_machine.is_standby:
-                if _is_wake_command(text_clean):
-                    ambient_count = len(state_machine.get_ambient_notes())
-                    state_machine.unmute()
-                    log.info(f"⚡ [STANDBY] Wake command detected: '{text_clean}'. Resuming active mode with {ambient_count} ambient notes.")
-                    broadcast_state("breathing")
-                    session.say("I'm here, Sir.")
-                    return
-                else:
-                    # User is conversing in the room; silently log note to daily vault, ZERO speech output
-                    log.info(f"📝 [STANDBY OBSERVER] Ambient note logged: '{text_clean}'")
-                    state_machine.add_ambient_note(text_clean)
-                    try:
-                        session.interrupt()
-                    except Exception:
-                        pass
-                    try:
-                        session.clear_user_turn()
-                    except Exception:
-                        pass
-                    return
-
-            # 4. Check for Hard Privacy ("shut up", "privacy mode", "go deaf", "chup")
-            if _is_privacy_command(text_clean):
+        if state_machine.is_muted:
+            if _is_wake_command(text_clean) and is_final:
+                _resume_active_with_summary("PRIVACY WAKE")
+            else:
                 try:
                     session.interrupt()
-                except Exception:
-                    pass
-                state_machine.mute()
-                broadcast_state("muted")
-                log.info(f"🔒 [PRIVACY] Entered Hard Privacy mode: '{text_clean}' - ZERO spoken reply")
-                try:
                     session.clear_user_turn()
                 except Exception:
                     pass
-                return
+            return
 
-            # 5. Check for Stark Lab Observer / Standby ("stand by", "observe", "take notes")
-            if _is_standby_command(text_clean):
+        if state_machine.is_standby:
+            if _is_wake_command(text_clean) and is_final:
+                _resume_active_with_summary("STANDBY WAKE")
+            elif is_final:
+                log.info(f"📝 [STANDBY OBSERVER] Ambient note logged: '{text_clean}'")
+                state_machine.add_ambient_note(text_clean)
                 try:
                     session.interrupt()
-                except Exception:
-                    pass
-                state_machine.standby()
-                broadcast_state("standby")
-                log.info(f"🔬 [STANDBY] Entered Stark Lab Observer mode: '{text_clean}' - Silent transition (zero speech)")
-                try:
                     session.clear_user_turn()
                 except Exception:
                     pass
-                return
+            return
 
+        if _is_privacy_command(text_clean):
+            try:
+                session.interrupt()
+                session.clear_user_turn()
+            except Exception:
+                pass
+            state_machine.mute()
+            broadcast_state("muted", text="Privacy Mode active")
+            log.info(f"🔒 [PRIVACY] Entered Hard Privacy mode: '{text_clean}'")
+            return
+
+        if _is_standby_command(text_clean):
+            try:
+                session.interrupt()
+                session.clear_user_turn()
+            except Exception:
+                pass
+            state_machine.standby()
+            broadcast_state("standby", text="Standby Observer active")
+            log.info(f"🔬 [STANDBY] Entered Stark Lab Observer mode: '{text_clean}'")
+            return
+
+        if is_final:
+            last_final_user_text = text_clean
             log_user_turn(text_clean)
+            broadcast_transcript("user", text_clean)
             state_machine.set_last_user_query(text_clean)
-            broadcast_state("solving")
-
-            # Concurrent Millisecond Reflex Dispatch (JEV System 1)
-            async def _run_reflex_fast_path(turn_text: str):
-                try:
-                    reflex = await system_one_reflex.evaluate_turn(turn_text)
-                    if reflex:
-                        executed, ack = await system_one_reflex.dispatch_fast_path(reflex, turn_text)
-                        if executed and ack:
-                            log.info(f"⚡ [FAST-PATH EXECUTED] {ack}")
-                            try:
-                                session.interrupt()
-                            except Exception:
-                                pass
-                            session.say(ack)
-                except Exception as e:
-                    log.debug(f"Reflex fast-path note: {e}")
-
-            asyncio.create_task(_run_reflex_fast_path(text_clean))
+            if not is_tool_running():
+                broadcast_state("solving", text=text_clean)
 
     @session.on("conversation_item_added")
     def on_item_added(event):
         global last_interaction_time
+        nonlocal last_final_user_text
         last_interaction_time = time.monotonic()
-        
-        # In standby or muted mode, drop all conversation events to protect private calls
+
         if state_machine.is_silent:
             return
 
         item = getattr(event, "item", None)
-        if item:
-            role = getattr(item, "role", "")
-            content = getattr(item, "content", "")
-            if role == "assistant" and content and isinstance(content, str):
-                scrubbed = _scrub_agent_text(content.strip())
-                if scrubbed:
-                    log_agent_turn(scrubbed)
-                broadcast_state("speaking")
-            elif role == "user" and content and isinstance(content, str):
-                text_clean = content.strip()
-                if (
-                    _is_ambient_ivr(text_clean)
-                    or _is_privacy_command(text_clean)
-                    or _is_standby_command(text_clean)
-                ):
-                    return
-                log_user_turn(text_clean)
-                state_machine.set_last_user_query(text_clean)
-                broadcast_state("solving")
-                _learn_user_preference_passively(text_clean)
+        if not item:
+            return
+        role = getattr(item, "role", "")
+        text_clean = _extract_item_text(getattr(item, "content", ""))
+        if not text_clean:
+            return
+
+        if role == "assistant":
+            scrubbed = _scrub_agent_text(text_clean)
+            if scrubbed:
+                log_agent_turn(scrubbed)
+                broadcast_transcript("assistant", scrubbed)
+                if not is_tool_running():
+                    broadcast_state("speaking", text=scrubbed)
+                if last_final_user_text:
+                    u_snapshot = last_final_user_text
+                    threading.Thread(
+                        target=memory_engine.log_interaction,
+                        args=(u_snapshot, scrubbed),
+                        daemon=True,
+                    ).start()
+        elif role == "user":
+            if (
+                _is_ambient_ivr(text_clean)
+                or _is_privacy_command(text_clean)
+                or _is_standby_command(text_clean)
+            ):
+                return
+            last_final_user_text = text_clean
+            state_machine.set_last_user_query(text_clean)
+            threading.Thread(target=_learn_user_preference_passively, args=(text_clean,), daemon=True).start()
 
     async def _phone_call_watcher():
-        """Proactive background watcher: auto-mutes Friday if connected Android phone receives or enters a call."""
+        """Proactive background watcher: auto-mutes Friday if connected Android phone enters a call (non-blocking)."""
         auto_muted = False
-        while True:
+        disconnected_backoff = 10.0
+        while not stop_event.is_set():
             try:
-                call_st = get_phone_call_state()
+                call_st = await asyncio.to_thread(get_phone_call_state)
                 if call_st == -1:
-                    await asyncio.sleep(5.0)
+                    await asyncio.sleep(disconnected_backoff)
+                    disconnected_backoff = min(disconnected_backoff * 1.5, 60.0)
                     continue
-                if call_st in (1, 2):  # 1=RINGING, 2=OFFHOOK (active call)
+                disconnected_backoff = 10.0
+                if call_st in (1, 2):  # 1=RINGING, 2=OFFHOOK
                     if state_machine.is_active:
                         log.info(f"📞 [PHONE SENSING] Phone call active (state {call_st}). Auto-entering standby.")
                         try:
@@ -564,43 +743,118 @@ async def rtc_session(ctx: agents.JobContext):
                         except Exception:
                             pass
                         state_machine.standby()
-                        broadcast_state("standby")
+                        broadcast_state("standby", text="Phone call detected (Standby)")
                         auto_muted = True
                 elif call_st == 0 and auto_muted:
                     if state_machine.is_silent:
                         log.info("📞 [PHONE SENSING] Phone call ended. Resuming active mode.")
                         state_machine.unmute()
-                        broadcast_state("breathing")
+                        broadcast_state("breathing", text="Call ended — back online")
                     auto_muted = False
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(3.0)
+            except asyncio.CancelledError:
+                break
             except Exception:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(10.0)
+
+    is_console_mode = getattr(cli.AgentsConsole.get_instance(), "enabled", False)
+    smooth_audio_output: SmoothRoomAudioOutput | None = None
+    smooth_pub_task: asyncio.Task | None = None
 
     start_kwargs = {
         "room": ctx.room,
-        "agent": Assistant(),
+        "agent": assistant_agent,
     }
-    if noise_cancellation is not None:
-        try:
-            start_kwargs["room_options"] = room_io.RoomOptions(
-                audio_input=room_io.AudioInputOptions(
-                    noise_cancellation=noise_cancellation.BVC(),
-                ),
-            )
-        except Exception as e:
-            log.debug(f"Noise cancellation initialization skipped: {e}")
+    if not is_console_mode:
+        smooth_audio_output = SmoothRoomAudioOutput(ctx.room, queue_size_ms=800)
+        session.output.audio = smooth_audio_output
+        # Chromium/Electron already performs client-side AEC, NS, and AGC; avoid stacking double filters
+        start_kwargs["room_options"] = room_io.RoomOptions(
+            audio_input=room_io.AudioInputOptions(
+                sample_rate=24000,
+                num_channels=1,
+                frame_size_ms=20,
+                noise_cancellation=None,
+                auto_gain_control=False,
+            ),
+            audio_output=False,
+        )
 
     await session.start(**start_kwargs)
-
-    audio_monitor_task = asyncio.create_task(audio_level_monitor(ctx.room))
-    phone_watcher_task = asyncio.create_task(_phone_call_watcher())
     await ctx.connect()
+    if smooth_audio_output is not None:
+        smooth_pub_task = asyncio.create_task(smooth_audio_output.start())
+
     print(f"\n{GREEN}{BOLD}✨ FRIDAY IS ONLINE & READY (LiveKit WebRTC + Gemini Live API Active){RESET}\n", flush=True)
-    broadcast_state("breathing")
+    broadcast_state("breathing", text="Online and ready, Sir.")
+
+    async def _live_context_watcher():
+        """Silently pushes debounced live desktop window + browser URL + memory updates when focus settles."""
+        nonlocal last_ctx_sig
+        pending_sig = None
+        last_push_ts = time.monotonic()
+        while not stop_event.is_set():
+            try:
+                await asyncio.sleep(1.8)
+                if (
+                    state_machine.is_silent
+                    or is_tool_running()
+                    or current_agent_st in ("speaking", "thinking")
+                    or current_user_st == "speaking"
+                ):
+                    continue
+                new_instructions, new_sig = await asyncio.to_thread(_prepare_instructions)
+                if new_sig == last_ctx_sig:
+                    pending_sig = None
+                    continue
+                if new_sig != pending_sig:
+                    pending_sig = new_sig
+                    continue
+                now_mono = time.monotonic()
+                if now_mono - last_push_ts < 5.0:
+                    continue
+                last_ctx_sig = new_sig
+                pending_sig = None
+                last_push_ts = now_mono
+                await assistant_agent.update_instructions(new_instructions)
+                log.debug(f"🔄 [LIVE CONTEXT] Synced instruction context (win/url={new_sig[1][:30]} | {new_sig[2][:40]})")
+            except asyncio.CancelledError:
+                break
+            except Exception as ce:
+                log.debug(f"Live context watcher notice: {ce}")
+
+    phone_watcher_task = asyncio.create_task(_phone_call_watcher())
+    live_ctx_task = asyncio.create_task(_live_context_watcher())
+
+    # Wait until room disconnects rather than keeping zombie loops running forever
+    disconnected_future = asyncio.Future()
+    def _on_disconnected(*_args):
+        if not disconnected_future.done():
+            session_loop.call_soon_threadsafe(disconnected_future.set_result, True)
+    try:
+        ctx.room.on("disconnected", _on_disconnected)
+    except Exception:
+        pass
 
     try:
-        await asyncio.gather(audio_monitor_task, phone_watcher_task)
+        await asyncio.wait(
+            [phone_watcher_task, live_ctx_task, disconnected_future],
+            return_when=asyncio.FIRST_COMPLETED
+        )
     finally:
+        stop_event.set()
+        for t in (phone_watcher_task, live_ctx_task, smooth_pub_task):
+            if t is not None and not t.done():
+                t.cancel()
+        if smooth_audio_output is not None:
+            try:
+                await smooth_audio_output.aclose()
+            except Exception:
+                pass
+        try:
+            await mcp_manager.stop_all_servers()
+        except Exception:
+            pass
         proactive_observer.stop()
         hotkey_manager.stop()
 

@@ -29,6 +29,7 @@ class MemoryEngine:
         with sqlite3.connect(str(self.db_path)) as init_conn:
             init_conn.execute("PRAGMA journal_mode=WAL;")
             init_conn.execute("PRAGMA synchronous=NORMAL;")
+            init_conn.execute("PRAGMA foreign_keys=ON;")
         self._init_db()
         self._seed_default_profile()
         self._seed_default_graph()
@@ -40,6 +41,7 @@ class MemoryEngine:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
             self._local.conn = conn
         return conn
 
@@ -349,22 +351,26 @@ class MemoryEngine:
         if direct:
             return direct
 
-        # 2. Alias match or attribute match via SQL scan
-        query_pattern = f"%{clean_q}%"
+        # 2. Check parsed names, aliases, and attribute values (ignoring JSON key names like "phone")
+        q_low = clean_q.lower()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT id, name, entity_type, aliases_json, attributes_json, updated_at
                 FROM graph_entities
-                WHERE aliases_json LIKE ? OR attributes_json LIKE ? OR name LIKE ?
-                LIMIT 1
-            """, (query_pattern, query_pattern, query_pattern))
-            row = cursor.fetchone()
-            if row:
+            """)
+            for row in cursor.fetchall():
                 res = dict(row)
-                res["aliases"] = json.loads(res.pop("aliases_json") or "[]")
-                res["attributes"] = json.loads(res.pop("attributes_json") or "{}")
-                return res
+                aliases = json.loads(res.pop("aliases_json") or "[]")
+                attrs = json.loads(res.pop("attributes_json") or "{}")
+                res["aliases"] = aliases
+                res["attributes"] = attrs
+
+                name_l = (res.get("name") or "").lower()
+                alias_hit = any(q_low == str(a).lower() or q_low in str(a).lower() for a in aliases)
+                val_hit = any(q_low == str(v).lower() or (len(q_low) >= 3 and q_low in str(v).lower()) for v in attrs.values())
+                if q_low in name_l or alias_hit or val_hit:
+                    return res
 
         return None
 
@@ -435,7 +441,7 @@ class MemoryEngine:
             FROM graph_relations r
             JOIN traversal t ON (r.source_id = t.current_id OR r.target_id = t.current_id)
             WHERE t.depth < ?
-              AND instr(t.path, CASE WHEN r.source_id = t.current_id THEN r.target_id ELSE r.source_id END) = 0
+              AND instr('->' || t.path || '->', '->' || CASE WHEN r.source_id = t.current_id THEN r.target_id ELSE r.source_id END || '->') = 0
         )
         SELECT DISTINCT 
             tr.depth,
@@ -494,7 +500,7 @@ class MemoryEngine:
             FROM graph_relations r
             JOIN path_finder pf ON (r.source_id = pf.current_id OR r.target_id = pf.current_id)
             WHERE pf.depth < ?
-              AND instr(pf.path, CASE WHEN r.source_id = pf.current_id THEN r.target_id ELSE r.source_id END) = 0
+              AND instr('->' || pf.path || '->', '->' || CASE WHEN r.source_id = pf.current_id THEN r.target_id ELSE r.source_id END || '->') = 0
         )
         SELECT path, depth
         FROM path_finder
@@ -574,11 +580,23 @@ class MemoryEngine:
                 JOIN graph_entities t ON t.id = r.target_id
                 ORDER BY r.updated_at DESC
                 LIMIT ?
-            """, (limit,))
+            """, (max(limit * 3, 20),))
             rows = cursor.fetchall()
 
         if not rows:
             return ""
+
+        kw_lows = [k.strip().lower() for k in (keywords or []) if k and k.strip()]
+        if kw_lows:
+            scored = []
+            for r in rows:
+                hay = f"{r['source_name']} {r['relation_type']} {r['target_name']} {r['context'] or ''}".lower()
+                hits = sum(1 for k in kw_lows if k in hay)
+                scored.append((hits, r))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            rows = [r for _, r in scored[:limit]]
+        else:
+            rows = rows[:limit]
 
         lines = ["# Cortex Knowledge Graph (Entities & Connections):"]
         for r in rows:

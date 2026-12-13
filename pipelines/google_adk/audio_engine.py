@@ -14,8 +14,8 @@ OUTPUT_SAMPLE_RATE = 24000
 OUTPUT_CHANNELS = 1
 OUTPUT_BLOCK_SIZE = 1024
 
-# Mic gain multiplier to ensure quiet laptop mics are clearly heard by Gemini
-MIC_GAIN_BOOST = 2.5
+# Gentle mic boost to avoid clipping/echo feedback
+MIC_GAIN_BOOST = 1.4
 
 class AudioEngine:
     def __init__(self, out_queue: asyncio.Queue, in_queue: asyncio.Queue):
@@ -28,17 +28,28 @@ class AudioEngine:
 
         self._speaker_buffer = bytearray()
         self._buffer_lock = threading.Lock()
+        self._consumer_task = None
+
+    def _enqueue_mic_safe(self, raw_bytes: bytes):
+        if self.out_queue.full():
+            try:
+                self.out_queue.get_nowait()
+            except Exception:
+                pass
+        try:
+            self.out_queue.put_nowait(raw_bytes)
+        except Exception:
+            pass
 
     def _mic_callback(self, indata, frames, time_info, status):
         if status:
             log.debug(f"Input stream status: {status}")
         if self.running and self.loop and not self.loop.is_closed():
-            # Apply gain boost & clip to 16-bit range so whisper/quiet speech is clear
             audio_data = indata.astype(np.float32) * MIC_GAIN_BOOST
             audio_data = np.clip(audio_data, -32768, 32767).astype(np.int16)
-            
+
             raw_bytes = audio_data.tobytes()
-            self.loop.call_soon_threadsafe(self.out_queue.put_nowait, raw_bytes)
+            self.loop.call_soon_threadsafe(self._enqueue_mic_safe, raw_bytes)
 
     def _speaker_callback(self, outdata, frames, time_info, status):
         if status:
@@ -93,7 +104,7 @@ class AudioEngine:
 
         self._input_stream.start()
         self._output_stream.start()
-        asyncio.create_task(self._queue_consumer())
+        self._consumer_task = asyncio.create_task(self._queue_consumer())
         log.info("🔊 Audio Engine started with Automatic Gain Boost (16kHz In / 24kHz Out)")
 
     async def play_audio_chunk(self, audio_bytes: bytes):
@@ -110,6 +121,8 @@ class AudioEngine:
 
     async def stop(self):
         self.running = False
+        if self._consumer_task and not self._consumer_task.done():
+            self._consumer_task.cancel()
         self.flush_output()
         if self._input_stream:
             try:

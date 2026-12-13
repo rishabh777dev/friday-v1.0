@@ -9,6 +9,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import asyncio
 import logging
 import time
+import numpy as np
 from dotenv import load_dotenv
 
 # Add project root to sys.path
@@ -22,12 +23,13 @@ from google import genai
 from google.genai import types
 
 from core.memory.memory_manager import memory_engine
-from prompts.instructions import AGENT_INSTRUCTION
+from prompts.instructions import build_hermes_instruction
+from core.live_context import live_context, get_extra_context_blocks
 from core.diagnostic_logger import (
     log_user_turn, log_agent_turn, log_tool_start, log_tool_finish,
     get_friendly_tool_name, BOLD, GREEN, CYAN, MAGENTA, RESET
 )
-from core.ui_bridge import ensure_ui_bridge_running, broadcast_state, broadcast_audio_level
+from core.ui_bridge import ensure_ui_bridge_running, broadcast_state, broadcast_audio_level, broadcast_transcript, broadcast_command, get_ui_config
 from pipelines.google_adk.tools_adapter import ALL_ADK_TOOLS, TOOL_MAP
 from pipelines.google_adk.audio_engine import AudioEngine
 
@@ -47,21 +49,28 @@ class GoogleADKAgent:
             self.client._api_client._websocket_ssl_ctx["ping_interval"] = None
             self.client._api_client._websocket_ssl_ctx["ping_timeout"] = None
 
-        self.mic_queue = asyncio.Queue()
-        self.speaker_queue = asyncio.Queue()
+        self.mic_queue = asyncio.Queue(maxsize=64)
+        self.speaker_queue = asyncio.Queue(maxsize=128)
         self.audio_engine = AudioEngine(self.mic_queue, self.speaker_queue)
         self.running = False
         ensure_ui_bridge_running()
 
     def build_config(self) -> types.LiveConnectConfig:
+        ui_cfg = get_ui_config()
         dynamic_memory = memory_engine.get_dynamic_context_summary()
-        combined_instructions = f"{AGENT_INSTRUCTION}\n\n# User Profile & Memory:\n{dynamic_memory}"
+        snap = live_context.collect_sync()
+        combined_instructions = build_hermes_instruction(
+            active_window_summary=snap.get("summary", ""),
+            dynamic_memory=dynamic_memory,
+            live_context_extra=get_extra_context_blocks(),
+            writing_context=ui_cfg.get("writingContext", "concise"),
+        )
 
         return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=str(ui_cfg.get("selectedVoice") or "Aoede"))
                 )
             ),
             system_instruction=types.Content(
@@ -82,11 +91,11 @@ class GoogleADKAgent:
 
     async def _send_mic_audio(self, session):
         """Streams live 16kHz PCM microphone audio to Gemini Live API with paced batching."""
+        speaking_state_active = False
+        buffer = bytearray()
+        # 3200 bytes = 100ms at 16kHz 16-bit mono
+        target_batch_size = 3200
         try:
-            buffer = bytearray()
-            # 3200 bytes = 100ms at 16kHz 16-bit mono
-            target_batch_size = 3200
-
             while self.running:
                 chunk = await self.mic_queue.get()
                 if chunk:
@@ -95,20 +104,23 @@ class GoogleADKAgent:
                 if len(buffer) >= target_batch_size:
                     send_bytes = bytes(buffer[:target_batch_size])
                     del buffer[:target_batch_size]
-                    
-                    # Calculate mic amplitude
+
+                    # Calculate mic amplitude (debounce listening/breathing transitions cleanly)
                     try:
                         audio_arr = np.frombuffer(send_bytes, dtype=np.int16)
                         rms = np.sqrt(np.mean(audio_arr.astype(np.float64) ** 2))
                         norm_rms = min(max(rms / 4000.0, 0.0), 1.0)
-                        broadcast_audio_level(norm_rms)
-                        if norm_rms > 0.08:
+                        broadcast_audio_level(norm_rms, source="user")
+                        if norm_rms > 0.10 and not speaking_state_active:
+                            speaking_state_active = True
                             broadcast_state("listening")
+                        elif norm_rms < 0.04 and speaking_state_active:
+                            speaking_state_active = False
                     except Exception:
                         pass
 
                     await session.send_realtime_input(
-                        media=types.Blob(data=send_bytes, mime_type="audio/pcm;rate=16000")
+                        audio=types.Blob(data=send_bytes, mime_type="audio/pcm;rate=16000")
                     )
                     await asyncio.sleep(0.01)
         except asyncio.CancelledError:
@@ -134,7 +146,9 @@ class GoogleADKAgent:
                 try:
                     result = await func(**func_args)
                     elapsed = (time.perf_counter() - t0) * 1000.0
-                    log_tool_finish(func_name, elapsed, str(result), error=False)
+                    res_low = str(result or "").strip().lower()
+                    is_err = res_low.startswith(("unable to ", "failed", "error:", "i had trouble "))
+                    log_tool_finish(func_name, elapsed, str(result), error=is_err)
                 except Exception as e:
                     elapsed = (time.perf_counter() - t0) * 1000.0
                     result = f"Error executing {func_name}: {e}"
@@ -167,9 +181,14 @@ class GoogleADKAgent:
             async for response in session.receive():
                 server_content = getattr(response, "server_content", None)
                 if server_content:
+                    out_tr = getattr(server_content, "output_transcription", None)
+                    if out_tr and getattr(out_tr, "text", None):
+                        current_transcript_parts.append(out_tr.text)
+
                     model_turn = getattr(server_content, "model_turn", None)
                     if model_turn:
                         broadcast_state("speaking")
+                        broadcast_command("board_resume")
                         for part in model_turn.parts:
                             # 1. Direct 24kHz PCM Audio chunk from Gemini
                             if hasattr(part, "inline_data") and part.inline_data:
@@ -195,13 +214,19 @@ class GoogleADKAgent:
                             full_text = "".join(current_transcript_parts).strip()
                             if full_text:
                                 log_agent_turn(full_text)
+                                broadcast_transcript("assistant", full_text)
                             current_transcript_parts = []
 
                     # Handle User Interruption (Barge-In)
                     if getattr(server_content, "interrupted", False):
                         self.audio_engine.flush_output()
+                        broadcast_command("board_pause")
                         broadcast_state("listening")
                         current_transcript_parts = []
+
+                # Cancel in-flight tools if interrupted
+                if getattr(response, "tool_call_cancellation", None):
+                    self.audio_engine.flush_output()
 
                 # 3. Dynamic Tool Calling
                 tool_call = getattr(response, "tool_call", None)

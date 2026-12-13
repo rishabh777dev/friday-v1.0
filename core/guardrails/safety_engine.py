@@ -73,9 +73,9 @@ class SafetyEngine:
         msg = (message or kw.get("message") or "").strip()
 
         # 1. Critical OS Process Termination (Hard Block)
-        if tool in ("system_control", "open_app") and act in ("close", "kill", "terminate"):
+        if tool in ("system_control", "open_app", "window_control") and act in ("close", "kill", "terminate"):
             for proc in FORBIDDEN_PROCESSES:
-                if proc == tgt or tgt.endswith(proc):
+                if proc == tgt or tgt.endswith(proc) or proc.replace(".exe", "") == tgt:
                     return SafetyResult(
                         allowed=False,
                         risk_level=RiskLevel.DANGEROUS,
@@ -85,8 +85,9 @@ class SafetyEngine:
 
         # 2. File & Directory Deletion
         if tool in ("folder_file", "filesystem") and act in ("delete", "remove", "rmdir"):
+            normalized_tgt = tgt.replace("/", "\\")
             for path in FORBIDDEN_PATHS:
-                if tgt.startswith(path):
+                if path in normalized_tgt:
                     return SafetyResult(
                         allowed=False,
                         risk_level=RiskLevel.DANGEROUS,
@@ -206,10 +207,16 @@ class SafetyEngine:
         kwargs = pending["kwargs"]
 
         try:
-            if inspect.iscoroutinefunction(func):
+            # Unwrap LiveKit FunctionTool wrappers if present
+            raw_func = getattr(func, "_func", None) or getattr(func, "func", None) or getattr(func, "__wrapped__", None) or func
+            if inspect.iscoroutinefunction(raw_func):
+                res = await raw_func(*args, **kwargs)
+            elif inspect.iscoroutinefunction(func):
                 res = await func(*args, **kwargs)
             else:
                 res = await asyncio.to_thread(func, *args, **kwargs)
+                if inspect.isawaitable(res):
+                    res = await res
             return True, str(res)
         except Exception as e:
             log.error(f"Error executing confirmed action: {e}")

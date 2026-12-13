@@ -123,12 +123,20 @@ class ReflexionEngine:
         }
         report["checks"]["credentials"] = keys
 
-        # 4. Recent Failure Count (last 20 calls)
+        # 4. Recent Failure Count & Latest Errors (last 20 calls)
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) as count FROM execution_logs WHERE status = 'FAILED' ORDER BY id DESC LIMIT 20")
+            cursor.execute("SELECT COUNT(*) as count FROM (SELECT status FROM execution_logs ORDER BY id DESC LIMIT 20) WHERE status = 'FAILED'")
             failures = cursor.fetchone()["count"]
             report["checks"]["recent_tool_failures"] = failures
+            cursor.execute(
+                "SELECT tool_name, error_message, timestamp FROM execution_logs WHERE status = 'FAILED' ORDER BY id DESC LIMIT 3"
+            )
+            recent_errors = [dict(r) for r in cursor.fetchall()]
+            if recent_errors:
+                report["checks"]["recent_errors"] = recent_errors
+                if failures >= 2:
+                    report["status"] = "DEGRADED"
 
         return report
 
