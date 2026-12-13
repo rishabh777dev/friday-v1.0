@@ -238,7 +238,6 @@ function FridayHudApp() {
           }
           setBridgeConnected(true);
           console.log('[Friday Bridge]: Connected to backend bridge');
-          ws.send(JSON.stringify({ type: 'ui_config', config: configRef.current }));
         };
 
         ws.onmessage = (event) => {
@@ -278,6 +277,13 @@ function FridayHudApp() {
                   el.muted = isSilent;
                 } catch (e) {}
               });
+            } else if (data.type === 'ui_config' && data.config) {
+              const merged = { ...DEFAULT_CONFIG, ...data.config };
+              configRef.current = merged;
+              setConfig(merged);
+              try {
+                localStorage.setItem('friday_agui_config', JSON.stringify(merged));
+              } catch (e) {}
             } else if (data.type === 'transcript') {
               const role = data.role || 'assistant';
               const text = (data.text || '').trim();
@@ -500,7 +506,8 @@ function FridayHudApp() {
   // Derive synced written state beside the Thinking Orb
   let displayLabel = toolLabel;
   if (!displayLabel) {
-    if (currentAction === 'speaking') displayLabel = 'Speaking';
+    if (!bridgeConnected || currentAction === 'connecting' || webrtcStatus === 'connecting') displayLabel = 'Connecting';
+    else if (currentAction === 'speaking') displayLabel = 'Speaking';
     else if (currentAction === 'listening') displayLabel = 'Listening';
     else if (currentAction === 'solving' || currentAction === 'thinking') displayLabel = 'Thinking';
     else if (currentAction === 'searching' || currentAction === 'screen') displayLabel = 'Scanning';
@@ -511,14 +518,16 @@ function FridayHudApp() {
   }
 
   const isMutedOrStandby = currentAction === 'muted' || currentAction === 'standby';
+  const isBooting = !bridgeConnected || currentAction === 'connecting' || webrtcStatus === 'connecting';
   const showCollapsedText =
     Boolean(toolLabel) ||
+    isBooting ||
     (currentAction !== 'breathing' &&
       currentAction !== 'listening' &&
       currentAction !== 'speaking' &&
       !isMutedOrStandby);
   const showHeaderLabel = isCardExpanded || showCollapsedText;
-  const requestedOrb = webrtcStatus === 'connecting' && currentAction === 'breathing' ? 'connecting' : orbState;
+  const requestedOrb = isBooting && !isMutedOrStandby ? 'connecting' : orbState;
   const safeOrbState = VALID_ORB_STATES.has(requestedOrb) ? requestedOrb : 'breathing';
 
   useLayoutEffect(() => {

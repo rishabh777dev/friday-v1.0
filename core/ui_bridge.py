@@ -1,6 +1,7 @@
+import asyncio
+from http import HTTPStatus
 import json
 import logging
-import asyncio
 import os
 import threading
 import time
@@ -22,8 +23,8 @@ _main_loop = None
 # Active UI state tracking to eliminate rapid state-overwrite flashing
 _last_state_payload: Dict[str, Any] = {
     "type": "state",
-    "state": "breathing",
-    "text": "FRIDAY",
+    "state": "connecting",
+    "text": "Initializing FRIDAY...",
     "tool": ""
 }
 _active_tool_depth = 0
@@ -111,8 +112,9 @@ async def websocket_handler(websocket):
         connected_clients.add(websocket)
         initial_state = dict(_last_state_payload)
     try:
-        # Send latest authoritative state on connect
+        # Send latest authoritative state and persisted UI config on connect
         await websocket.send(json.dumps(initial_state))
+        await websocket.send(json.dumps({"type": "ui_config", "config": get_ui_config()}))
         async for raw_msg in websocket:
             try:
                 data = json.loads(raw_msg)
@@ -186,10 +188,22 @@ async def websocket_handler(websocket):
             connected_clients.discard(websocket)
             _overlay_clients.discard(websocket)
 
+def _process_health_request(connection, request):
+    if getattr(request, "path", "") == "/healthz":
+        return connection.respond(HTTPStatus.OK, "ok\n")
+    return None
+
+
 async def start_websocket_server(port: int = 8765):
     global _main_loop
     loop = asyncio.get_running_loop()
-    server = await websockets.serve(websocket_handler, "127.0.0.1", port, reuse_address=True)
+    server = await websockets.serve(
+        websocket_handler,
+        "127.0.0.1",
+        port,
+        reuse_address=True,
+        process_request=_process_health_request,
+    )
     _main_loop = loop
     log.info(f"⚡ UI WebSocket Server active on ws://127.0.0.1:{port}")
     await server.wait_closed()
@@ -212,9 +226,8 @@ def broadcast_state(state: str, text: str = "", tool: str = ""):
     msg = json.dumps(payload)
     try:
         asyncio.run_coroutine_threadsafe(_send_to_all(msg), loop)
-        return overlay_count > 0 or clients_exist
     except Exception:
-        return False
+        pass
 
 def broadcast_transcript(role: str, text: str):
     """Thread-safe live transcript entry broadcast to Electron AGUI feed."""
