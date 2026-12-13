@@ -1,0 +1,529 @@
+.screen-overlay-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  overflow: hidden;
+  background: transparent !important;
+  z-index: 999999;
+}
+
+.overlay-draw-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.overlay-item {
+  pointer-events: none;
+  transition: opacity 0.45s cubic-bezier(0.23, 1, 0.32, 1), transform 0.45s cubic-bezier(0.23, 1, 0.32, 1);
+  will-change: opacity, transform;
+}
+
+.overlay-item.fading {
+  opacity: 0 !important;
+  transform: scale(0.96);
+}
+
+/* Handwritten Patrick Hand labels with strong contrast over both light PDFs and dark IDEs */
+.hand-label {
+  font-family: 'Patrick Hand', cursive, sans-serif;
+  font-size: 21px;
+  font-weight: 400;
+  color: #FFFFFF;
+  paint-order: stroke fill;
+  stroke: rgba(12, 12, 14, 0.92);
+  stroke-width: 4.5px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  white-space: nowrap;
+  animation: label-appear 0.25s cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+@keyframes label-appear {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Real-Time GPU-Tracked Drawing Pen / Stylus Cursor */
+.drawing-pen-cursor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 40px;
+  height: 40px;
+  pointer-events: none;
+  z-index: 1000000;
+  will-change: transform, opacity;
+  opacity: 0;
+  transition: opacity 0.18s cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.drawing-pen-cursor.visible {
+  opacity: 1;
+}
+
+.pen-stylus-inner {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  transform: translate(-4px, -30px);
+  transform-origin: 4px 30px;
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.65));
+  animation: pen-idle-tilt 0.7s ease-in-out infinite alternate;
+}
+
+@keyframes pen-idle-tilt {
+  0% {
+    transform: translate(-4px, -30px) rotate(-5deg);
+  }
+  100% {
+    transform: translate(-4px, -30px) rotate(-10deg);
+  }
+}
+
+.pen-tip-glow {
+  position: absolute;
+  top: 25.5px;
+  left: -0.5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.9), 0 0 20px rgba(0, 0, 0, 0.4);
+}
+
+/* Laser Point Indicator */
+.laser-point {
+  position: absolute;
+  width: 32px;
+  height: 32px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.laser-core {
+  position: absolute;
+  inset: 8px;
+  border-radius: 50%;
+  background: #F2706B;
+  box-shadow: 0 0 14px rgba(242, 112, 107, 0.9);
+}
+
+.laser-ring {
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  border: 2.5px solid #F2706B;
+  opacity: 0.85;
+  animation: laser-pulse 1.3s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+@keyframes laser-pulse {
+  0% {
+    transform: scale(0.35);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+/* Neutral Matte-Charcoal Speech Bubble (zero blue tint) */
+.clicky-bubble {
+  position: absolute;
+  transform: translateY(calc(-100% - 14px));
+  background: rgba(14, 14, 17, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-left-width: 3px;
+  border-radius: 16px;
+  padding: 12px 18px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+  max-width: 360px;
+  pointer-events: none;
+  animation: bubble-pop-above 0.26s cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.clicky-bubble.below {
+  transform: translateY(14px);
+  animation: bubble-pop-below 0.26s cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.clicky-bubble-text {
+  font-family: 'Patrick Hand', cursive, sans-serif;
+  font-size: 20px;
+  line-height: 1.35;
+  color: #F4F4F5;
+  margin: 0;
+}
+
+.clicky-bubble-tail {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: rgba(14, 14, 17, 0.95);
+  border-right: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  transform: rotate(45deg);
+  bottom: -7px;
+  left: 26px;
+}
+
+.clicky-bubble.below .clicky-bubble-tail {
+  bottom: auto;
+  top: -7px;
+  border-right: none;
+  border-bottom: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+@keyframes bubble-pop-above {
+  0% {
+    opacity: 0;
+    transform: translateY(calc(-100% - 6px)) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(calc(-100% - 14px)) scale(1);
+  }
+}
+
+@keyframes bubble-pop-below {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(14px) scale(1);
+  }
+}
+
+/* Action Feedback: Click Ripples & Type/Hotkey Pill */
+.click-ripple-wrap {
+  position: absolute;
+  width: 56px;
+  height: 56px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.click-ripple-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2.5px solid #3E9E5C;
+  animation: click-ripple-expand 0.85s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.click-ripple-ring.ring-2 {
+  animation-delay: 0.16s;
+  opacity: 0;
+}
+
+.click-ripple-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+}
+
+.click-ripple-tag {
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  font-weight: 600;
+  color: #f4f4f5;
+  background: rgba(12, 12, 15, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+@keyframes click-ripple-expand {
+  0% {
+    transform: scale(0.25);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.action-toast-pill {
+  position: fixed;
+  bottom: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(12, 12, 15, 0.93);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  padding: 7px 16px;
+  color: #f4f4f5;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  animation: toast-pop 0.2s cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+.action-toast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+@keyframes toast-pop {
+  0% { opacity: 0; transform: translate(-50%, 8px) scale(0.95); }
+  100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+/* Transparent Direct-On-Screen ClickyDraw Host (NO dark blocking rectangle!) */
+.clicky-screen-sketch-transparent {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent !important;
+  pointer-events: none;
+}
+
+.clicky-screen-sketch-host {
+  background: transparent !important;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45));
+}
+
+.clicky-screen-sketch-host svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 92vw;
+  max-height: 88vh;
+  overflow: visible;
+}
+
+/* ==========================================================================
+   HeyClicky Teacher Mode: Cream Paper Boards, Highlighter & Follow-Up Chips
+   ========================================================================== */
+.paper-board-wrapper {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  z-index: 999998;
+  animation: paper-sheet-enter 320ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+@keyframes paper-sheet-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.paper-board-card {
+  pointer-events: auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background-color: #FBF7EE;
+  border: 1px solid rgba(28, 30, 36, 0.14);
+  border-radius: 15px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.34), 0 4px 14px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+  transition: box-shadow 200ms ease, transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.paper-board-card[data-board="grid"] {
+  background-image:
+    linear-gradient(to right, rgba(28, 30, 36, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(28, 30, 36, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.paper-board-card[data-board="lined"] {
+  background-image:
+    linear-gradient(to bottom, transparent 27px, rgba(90, 168, 245, 0.13) 28px);
+  background-size: 100% 28px;
+}
+
+.paper-board-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px 7px 14px;
+  border-bottom: 1px solid rgba(28, 30, 36, 0.07);
+  background: rgba(251, 247, 238, 0.85);
+  cursor: grab;
+  user-select: none;
+}
+
+.paper-board-chrome:active {
+  cursor: grabbing;
+}
+
+.paper-chrome-dots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 52px;
+}
+
+.paper-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgba(28, 30, 36, 0.18);
+}
+
+.paper-chrome-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(28, 30, 36, 0.56);
+  letter-spacing: 0.2px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paper-chrome-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 52px;
+  justify-content: flex-end;
+}
+
+.paper-action-btn {
+  border: none;
+  background: transparent;
+  color: rgba(28, 30, 36, 0.45);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.paper-action-btn:hover,
+.paper-action-btn.pinned {
+  background: rgba(28, 30, 36, 0.08);
+  color: #1C1E24;
+}
+
+.paper-board-stage {
+  padding: 6px 12px 12px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.paper-board-stage svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+/* Follow-up Prompt Chips Below Cream Board */
+.paper-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+.paper-followup-chip {
+  font-family: 'Patrick Hand', cursive, sans-serif;
+  font-size: 15px;
+  line-height: 1.2;
+  color: #30333A;
+  background: #FFF9EB;
+  border: 1px solid rgba(28, 30, 36, 0.16);
+  border-radius: 999px;
+  padding: 6px 13px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms ease;
+}
+
+.paper-followup-chip:hover {
+  background: #FFF2CF;
+  transform: translateY(-1px);
+}
+
+.paper-followup-chip:active {
+  transform: scale(0.96);
+}
+
+.paper-chip-badge {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: rgba(255, 185, 48, 0.35);
+  color: #7C5200;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Smooth Marker Highlighter Sweep Over PDF / App Content */
+.marker-highlight-strip {
+  position: absolute;
+  border-radius: 5px;
+  pointer-events: none;
+  transform-origin: left center;
+  animation: marker-sweep 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes marker-sweep {
+  from {
+    opacity: 0.25;
+    transform: scaleX(0.08) rotate(-0.4deg);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1) rotate(-0.4deg);
+  }
+}
