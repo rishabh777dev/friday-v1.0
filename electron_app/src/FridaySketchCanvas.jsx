@@ -40,15 +40,47 @@ export function buildClickyProgram(rawCode) {
   const body = buildClickyFragment(rawCode);
 
   const preamble = `
-var __normOpts = function(o, fallbackTone) {
-  if (typeof o === 'string') return { tone: o };
-  return o ? Object.assign({}, o) : (fallbackTone ? { tone: fallbackTone } : {});
+var __activeTone = null;
+var __nums = function(s) {
+  if (typeof s !== 'string') return null;
+  var m = s.match(/-?\\d+(?:\\.\\d+)?/g);
+  return m ? m.map(Number) : null;
 };
+var __normOpts = function(o, fallbackTone) {
+  var res = (typeof o === 'string') ? { tone: o } : (o ? Object.assign({}, o) : {});
+  if ((res.color || res.stroke) && !res.tone) {
+    res.tone = res.color || res.stroke;
+    delete res.color;
+  }
+  if (!res.tone) {
+    if (fallbackTone) res.tone = fallbackTone;
+    else if (__activeTone) res.tone = __activeTone;
+  }
+  return res;
+};
+var color = function(c) {
+  __activeTone = (typeof c === 'string' && c.trim()) ? c.trim() : null;
+};
+var pen = color;
 var chip = function() {};
 var followup = function() {};
+var __origText = text;
+text = (function(orig) {
+  return function(x, y, s, o) {
+    if (typeof x === 'string') {
+      var ns = __nums(x);
+      if (ns && ns.length >= 2) return orig(ns[0], ns[1], String(y || ''), __normOpts(s));
+    }
+    return orig(x, y, s, __normOpts(o));
+  };
+})(__origText);
 var __origArrow = arrow;
 arrow = (function(orig) {
   return function(a, b, c, d, e) {
+    if (typeof a === 'string') {
+      var ns = __nums(a);
+      if (ns && ns.length >= 4) return orig([[ns[0], ns[1]], [ns[2], ns[3]]], __normOpts(b));
+    }
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && typeof d === 'number') {
       return orig([[a, b], [c, d]], __normOpts(e));
     }
@@ -61,6 +93,10 @@ arrow = (function(orig) {
 var __origLine = line;
 line = (function(orig) {
   return function(a, b, c, d, e) {
+    if (typeof a === 'string') {
+      var ns = __nums(a);
+      if (ns && ns.length >= 4) return orig([[ns[0], ns[1]], [ns[2], ns[3]]], __normOpts(b));
+    }
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && typeof d === 'number') {
       return orig([[a, b], [c, d]], __normOpts(e));
     }
@@ -73,6 +109,15 @@ line = (function(orig) {
 var __origCircle = circle;
 circle = (function(orig) {
   return function(x, y, r, o) {
+    if (typeof x === 'string') {
+      var ns = __nums(x);
+      if (ns && ns.length >= 2) {
+        o = y;
+        x = ns[0];
+        y = ns[1];
+        r = ns.length >= 3 ? ns[2] : 40;
+      }
+    }
     o = __normOpts(o);
     var res = orig(x, y, r, o);
     var isDark = (o.fill === 'ink');
@@ -89,16 +134,34 @@ circle = (function(orig) {
 var __origEllipse = ellipse;
 ellipse = (function(orig) {
   return function(x, y, rx, ry, o) {
+    if (typeof x === 'string') {
+      var ns = __nums(x);
+      if (ns && ns.length >= 4) return orig(ns[0], ns[1], ns[2], ns[3], __normOpts(y));
+    }
     return orig(x, y, rx, ry, __normOpts(o));
   };
 })(__origEllipse);
 var __origRect = rect;
 rect = (function(orig) {
   return function(x, y, w, h, o) {
+    if (typeof x === 'string') {
+      var ns = __nums(x);
+      if (ns && ns.length >= 4) return orig(ns[0], ns[1], ns[2], ns[3], __normOpts(y));
+    }
     return orig(x, y, w, h, __normOpts(o));
   };
 })(__origRect);
 var box = function(x, y, w, h, o) {
+  if (typeof x === 'string') {
+    var ns = __nums(x);
+    if (ns && ns.length >= 4) {
+      o = y;
+      x = ns[0];
+      y = ns[1];
+      w = ns[2];
+      h = ns[3];
+    }
+  }
   o = __normOpts(o);
   var explicitNoFill = (o.fill === false || o.fill === 'none' || o.fill === 'transparent');
   var isLargeContainer = (Number(w) >= 340 || Number(h) >= 210) && !o.fill;

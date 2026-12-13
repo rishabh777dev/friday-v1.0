@@ -1,4 +1,5 @@
 from core.ui_bridge import broadcast_screen_draw, broadcast_screen_clear, broadcast_sketch_card, get_ui_config
+import ast
 import asyncio
 import json
 import logging
@@ -56,6 +57,75 @@ from core.mcp.tool_registry import tool_registry
 
 log = logging.getLogger(__name__)
 _SCREEN_ACTION_LOCK = asyncio.Lock()
+
+def _normalize_clicky_code(raw_code: str) -> str:
+    """Strips markdown fences and normalizes accidental Python kwargs or string coords in ClickyDraw DSL."""
+    if not raw_code:
+        return ""
+    cleaned = re.sub(r"^```[\w-]*\s*\r?\n?", "", raw_code.strip())
+    cleaned = re.sub(r"\r?\n?```\s*$", "", cleaned).strip()
+    if not cleaned:
+        return ""
+
+    out_lines = []
+    # Process statements terminated by newlines or semicolons cleanly without touching JS comments/blocks
+    for chunk in re.split(r"(?<=[;\n])", cleaned):
+        s = chunk.strip()
+        if not s:
+            continue
+        trailing_semi = s.endswith(";")
+        core_stmt = s[:-1].strip() if trailing_semi else s
+        if not core_stmt or core_stmt.startswith("//") or core_stmt.startswith("var ") or core_stmt.startswith("let ") or core_stmt.startswith("const "):
+            out_lines.append(s)
+            continue
+        try:
+            tree = ast.parse(core_stmt, mode="eval")
+        except Exception:
+            out_lines.append(s)
+            continue
+
+        node = tree.body
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fn = node.func.id
+            args_vals = []
+            kw_dict = {}
+            valid = True
+            for i, a in enumerate(node.args):
+                try:
+                    val = ast.literal_eval(a)
+                except Exception:
+                    valid = False
+                    break
+                if i == 0 and isinstance(val, str) and fn in ("circle", "ellipse", "rect", "box", "arrow", "line", "text"):
+                    nums = [int(float(n)) if float(n).is_integer() else float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", val)]
+                    if len(nums) >= 2:
+                        args_vals.extend(nums)
+                        continue
+                if isinstance(val, dict) and i == len(node.args) - 1:
+                    kw_dict.update(val)
+                else:
+                    args_vals.append(val)
+            if valid:
+                for kw in node.keywords:
+                    try:
+                        kval = ast.literal_eval(kw.value)
+                    except Exception:
+                        valid = False
+                        break
+                    kname = "tone" if kw.arg == "color" else kw.arg
+                    kw_dict[kname] = kval
+            if valid and (node.keywords or (node.args and isinstance(getattr(node.args[0], "value", None), str) and args_vals)):
+                parts = [json.dumps(v) for v in args_vals]
+                if kw_dict:
+                    if "color" in kw_dict and "tone" not in kw_dict:
+                        kw_dict["tone"] = kw_dict.pop("color")
+                    parts.append(json.dumps(kw_dict))
+                rebuilt = f"{fn}({', '.join(parts)})"
+                out_lines.append(rebuilt + (";" if trailing_semi else ""))
+                continue
+        out_lines.append(s)
+    return "\n".join(out_lines)
+
 
 def _parse_xy_coords(coords: str):
     parts = [int(float(p.strip())) for p in coords.split(",") if p.strip()]
@@ -605,10 +675,9 @@ async def screen_draw(
         broadcast_screen_clear()
         return "Cleared all screen drawings, annotations, and boards."
 
-    # Clean optional markdown fences if the model wrapped ClickyDraw script in ```js ... ```
+    # Clean optional markdown fences and accidental Python-style kwargs/string coords inside ClickyDraw DSL
     if code:
-        code = re.sub(r"^```[\w-]*\s*\r?\n?", "", code.strip())
-        code = re.sub(r"\r?\n?```\s*$", "", code).strip()
+        code = _normalize_clicky_code(code)
 
     action_aliases = {
         "whiteboard": "teach",
