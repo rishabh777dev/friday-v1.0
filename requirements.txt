@@ -1,17 +1,23 @@
 # Core LiveKit dependencies
-livekit-agents>=1.6.10
-livekit-plugins-google>=1.6.9
+livekit-agents>=1.9.2
+livekit-plugins-google>=1.9.2
 livekit-plugins-noise-cancellation
 google-cloud-speech
+google-genai
+google-adk
+typesafe-sdk
 
 # Environment and configuration
 python-dotenv
+pyyaml
 
-# UI dependencies (for main.py visual interface)
+# UI dependencies
 PyQt6>=6.0.0
 numpy>=1.20.0
 
 # System automation and control
+psutil>=7.0
+uiautomation
 pyautogui
 pygetwindow
 pywin32

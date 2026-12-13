@@ -165,8 +165,11 @@ Thumbs.db
 credentials.json
 .spotify_cache
 config/spotify_config.json
+@AutomationLog.txt
 data/*.json
 data/*.db
+data/*.db-wal
+data/*.db-shm
 data/*.sqlite
 data/*.sqlite3
 data/client_secret_*.json

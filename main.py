@@ -37,17 +37,21 @@ def launch_full_system(pipeline: str = "livekit"):
         ui_proc = subprocess.Popen([sys.executable, str(ui_script)])
 
     try:
-        # 2. Run Voice Agent on main interactive foreground terminal
-        mode = "dev" if "--dev" in sys.argv or "-dev" in sys.argv else "console"
+        # 2. Run Voice Agent: in Full UI mode, use 'dev' (worker) mode so Electron UI handles
+        # the WebRTC microphone and speaker cleanly without dual-capture audio cracking.
+        mode = "dev"
         args = [mode] if pipeline == "livekit" else []
         run_script(agent_script, args)
     except KeyboardInterrupt:
         pass
     finally:
         try:
-            ui_proc.terminate()
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(ui_proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
-            pass
+            try:
+                ui_proc.terminate()
+            except Exception:
+                pass
 
 def launch_livekit_pipeline(mode: str = "console"):
     """Launches the LiveKit WebRTC Voice Pipeline (core/agent.py)."""
