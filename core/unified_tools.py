@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import re
+from typing import Any, Dict, Optional
 from livekit.agents import function_tool, RunContext
 
 from skills.system_control.open_app import open_app, close_app
@@ -57,6 +58,31 @@ from core.mcp.tool_registry import tool_registry
 
 log = logging.getLogger(__name__)
 _SCREEN_ACTION_LOCK = asyncio.Lock()
+_ACTION_EPOCH = 0
+
+
+def bump_action_epoch() -> int:
+    """Increments the action generation counter so queued pre-interruption OS actions abort safely."""
+    global _ACTION_EPOCH
+    _ACTION_EPOCH += 1
+    return _ACTION_EPOCH
+
+
+def get_action_epoch() -> int:
+    return _ACTION_EPOCH
+
+
+_ECHOED_RESULT_PREFIXES = (
+    "overlay drawing executed",
+    "teacher whiteboard active",
+    "✅ success",
+    "❌ failed",
+    "[live desktop:",
+    "[system directive:",
+    "unable to locate",
+    "scrolled down",
+    "scrolled up",
+)
 
 def _normalize_clicky_code(raw_code: str) -> str:
     """Strips markdown fences and normalizes accidental Python kwargs or string coords in ClickyDraw DSL."""
@@ -220,13 +246,14 @@ async def get_datetime(context: RunContext) -> str:
 
 @function_tool()
 @trace_tool
-async def system_control(context: RunContext, action: str, target: str = "") -> str:
+async def system_control(context: RunContext, action: str, target: str = "", count: int = 1) -> str:
     """
     Primary desktop OS control: Open ANY app, software, tool, or game installed on Windows dynamically.
     - action: 'open' (target=app name like 'claude', 'canva', 'antigravity', 'vs code', 'spotify', 'calculator', 'chrome', etc.)
     - action: 'close' (target=window title)
-    - action: 'scroll_up' / 'scroll_down'
+    - action: 'scroll_up' / 'scroll_down' / 'scroll_left' / 'scroll_right' (use `count=N` to scroll multiple times cleanly in a single call instead of spawning parallel calls!)
     - action: 'folder_file' (target=command like 'open Downloads')
+    NOTE: When opening an app to inspect or analyze it, call `system_control(action='open', ...)` first and wait for it to return BEFORE calling `screen_awareness`.
     """
     action = action.strip().lower()
     if action in ("standby", "stand_by", "mute", "silence", "privacy"):
@@ -240,6 +267,9 @@ async def system_control(context: RunContext, action: str, target: str = "") -> 
         from core.state_machine import state_machine
         state_machine.unmute()
         return ""
+    blocked = _is_blocked_by_ambient_gate()
+    if blocked:
+        return blocked
     if action == "open":
         return await open_app(context, target)
     elif action == "close":
@@ -249,8 +279,19 @@ async def system_control(context: RunContext, action: str, target: str = "") -> 
         return await close_app(context, target)
     elif action in ("scroll_up", "scroll_down", "scroll_left", "scroll_right"):
         dir_name = action.replace("scroll_", "")
+        steps = max(1, min(30, int(count or 1)))
+        epoch = get_action_epoch()
         async with _SCREEN_ACTION_LOCK:
-            return await asyncio.to_thread(scroll, dir_name, 500)
+            if get_action_epoch() != epoch:
+                return "Scroll aborted due to new user interruption."
+            last_msg = ""
+            for i in range(steps):
+                if get_action_epoch() != epoch:
+                    return f"Scroll stopped cleanly after {i}/{steps} steps due to interruption."
+                last_msg = await asyncio.to_thread(scroll, dir_name, 500)
+                if steps > 1 and i < steps - 1:
+                    await asyncio.sleep(0.09)
+            return last_msg if steps == 1 else f"Scrolled {dir_name} {steps} times."
     elif action in ("folder_file", "file", "folder"):
         if not target:
             return "Please specify file or folder command (e.g. 'open Downloads' or 'create folder Projects')."
@@ -285,6 +326,9 @@ async def browser_control(context: RunContext, action: str, query: str = "", url
         * 'navigate' (query='back' / 'forward' / 'refresh' / 'new_tab' / 'close_tab')
         * 'extract_text' (reads text from currently open webpage)
     """
+    blocked = _is_blocked_by_ambient_gate()
+    if blocked:
+        return blocked
     action = action.strip().lower()
     clean_query = query.strip()
 
@@ -294,25 +338,38 @@ async def browser_control(context: RunContext, action: str, query: str = "", url
         log.info(f"⚡ Smart Redirect: Routed '{clean_query}' from browser_control to system_control(open, '{app_target}')")
         return await system_control(context, "open", app_target)
 
+    epoch = get_action_epoch()
     if action in ("play_youtube", "play_video", "youtube_play"):
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "Browser action cancelled due to interruption."
             return await browser_play_youtube_video(context, query or url)
     elif action in ("search_quick", "quick_search", "duckduckgo", "fact_search"):
         return await search_web(context, query or url)
     elif action in ("search_google", "google", "search"):
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "Browser search cancelled due to interruption."
             return await browser_search_google(context, query)
     elif action in ("search_youtube", "youtube_search"):
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "YouTube search cancelled due to interruption."
             return await browser_search_youtube(context, query)
     elif action in ("open_youtube", "youtube"):
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "Open YouTube cancelled due to interruption."
             return await browser_open_youtube(context)
     elif action in ("open_url", "url", "open"):
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "Open URL cancelled due to interruption."
             return await browser_open_url(context, url or query)
     elif action == "navigate":
         async with _SCREEN_ACTION_LOCK:
+            if get_action_epoch() != epoch:
+                return "Browser navigate cancelled due to interruption."
             return await browser_navigate(context, query)
     elif action in ("extract_text", "read_page"):
         return await browser_extract_text(context, query or None)
@@ -351,6 +408,9 @@ async def _resolve_target_bounds(target: str) -> dict:
         return {"found": False}
 
     norm = target.strip().lower()
+    if any(norm.startswith(pref) or pref in norm for pref in _ECHOED_RESULT_PREFIXES):
+        log.warning(f"🛡️ Ignored echoed tool-output target in _resolve_target_bounds: '{target[:60]}'")
+        return {"found": False}
     if norm in (
         "active_window", "active window", "current_window", "current window",
         "window", "screen", "full_screen", "full screen", "desktop", "center", "middle"
@@ -378,10 +438,33 @@ async def _resolve_target_bounds(target: str) -> dict:
             "coord_space": "physical",
         }
 
-    # Tier 1: Windows UI Automation (works for Electron, Chrome, WPF, UWP, Explorer, VS Code)
+    # Tier 1: Windows UI Automation (fast-capped inside browsers)
     uia_res = await asyncio.to_thread(find_element_bounds, target)
     if uia_res and uia_res.get("found"):
         return uia_res
+
+    # Tier 1.5: Fast Local Windows WinRT OCR (~25-60ms offline; skipped for pure visual/relational controls)
+    visual_icon_words = (
+        "icon", "logo", "avatar", "profile picture", "thumbnail", "image",
+        "photo", "checkbox", "radio", "slider", "toggle", "dropdown",
+        "arrow", "chevron", "hamburger", "seat",
+    )
+    relational_words = (
+        "after ", "before ", "under ", "below ", "above ", "cheapest",
+        "lowest", "highest", "earliest", "latest", "first ", "second ",
+        "third ", "nearest", "date ", "showtime ",
+    )
+    wants_vision = any(vw in norm for vw in visual_icon_words) or any(rw in norm for rw in relational_words)
+    try:
+        from skills.system_control.ocr_engine import find_text_bounds
+        ocr_res = await asyncio.to_thread(find_text_bounds, target, True)
+        if ocr_res and ocr_res.get("found"):
+            score = int(ocr_res.get("score", 0))
+            min_score = 97 if wants_vision else 88
+            if score >= min_score:
+                return ocr_res
+    except Exception:
+        pass
 
     # Tier 2: Win32 native child control
     win = await asyncio.to_thread(get_active_window_details)
@@ -550,6 +633,74 @@ async def _run_screen_step(
             parts_out.append(await asyncio.to_thread(dispatch_system_hotkey, "enter"))
         return " -> ".join(parts_out)
 
+    if act in ("hover", "inspect", "tooltip"):
+        px, py = None, None
+        if coords:
+            try:
+                px, py = _parse_xy_coords(coords)
+            except Exception as e:
+                return f"Invalid coordinates '{coords}': {e}"
+        elif target:
+            res = await _resolve_target_bounds(target)
+            if not res.get("found"):
+                return f"Unable to locate '{target}' to hover."
+            px, py = int(res["x"]), int(res["y"])
+        else:
+            return "Coordinates or target required for hover."
+        from skills.system_control.input_engine import hover_screen_point
+        msg = await asyncio.to_thread(hover_screen_point, px, py, 0.35)
+        broadcast_screen_draw(action="laser", x=px, y=py, w=40, h=40, label=target or "Inspect", duration=1.0, color="cyan", coord_space="physical")
+        return msg
+
+    if act in ("drag", "drag_drop", "drag_select", "highlight_drag", "select_text"):
+        from skills.system_control.input_engine import drag_screen_points
+        from skills.system_control.ocr_engine import find_drag_span_bounds
+        from core.vision.screen_engine import locate_multiple_on_screen
+        x1 = y1 = x2 = y2 = None
+        clean_coords = (coords or "").strip()
+        if clean_coords and ("->" in clean_coords or ";" in clean_coords or " to " in clean_coords.lower()):
+            sep = "->" if "->" in clean_coords else (";" if ";" in clean_coords else " to ")
+            parts_c = re.split(re.escape(sep), clean_coords, maxsplit=1, flags=re.IGNORECASE)
+            if len(parts_c) == 2:
+                try:
+                    x1, y1 = _parse_xy_coords(parts_c[0])
+                    x2, y2 = _parse_xy_coords(parts_c[1])
+                except Exception as e:
+                    return f"Invalid drag coordinates '{coords}': {e}"
+        elif target or text:
+            start_q = target.strip()
+            end_q = text.strip()
+            if not end_q and " to " in start_q.lower():
+                m_span = re.match(r"^(?:from\s+)?(.+?)\s+to\s+(.+)$", start_q, flags=re.IGNORECASE)
+                if m_span:
+                    start_q, end_q = m_span.group(1).strip(), m_span.group(2).strip()
+            span = await asyncio.to_thread(find_drag_span_bounds, start_q, end_q, True)
+            if span and span.get("found"):
+                x1, y1, x2, y2 = span["start_x"], span["start_y"], span["end_x"], span["end_y"]
+            else:
+                batch = await locate_multiple_on_screen([start_q, end_q] if end_q else [start_q], active_window_only=True)
+                if end_q and len(batch) >= 2 and batch[0].get("found") and batch[1].get("found"):
+                    x1, y1 = int(batch[0]["x"]) - max(6, int(batch[0].get("w", 20) // 2)), int(batch[0]["y"])
+                    x2, y2 = int(batch[1]["x"]) + max(6, int(batch[1].get("w", 20) // 2)), int(batch[1]["y"])
+                elif len(batch) >= 1 and batch[0].get("found"):
+                    bw = int(batch[0].get("w", 120))
+                    x1, y1 = int(batch[0]["x"]) - bw // 2, int(batch[0]["y"])
+                    x2, y2 = int(batch[0]["x"]) + bw // 2, int(batch[0]["y"])
+        if x1 is None or y1 is None or x2 is None or y2 is None:
+            return f"Unable to locate drag range ('{target}' -> '{text}') on screen."
+        broadcast_screen_draw(
+            action="highlight",
+            x=min(x1, x2),
+            y=min(y1, y2) - 8,
+            w=max(40, abs(x2 - x1) + 8),
+            h=max(24, abs(y2 - y1) + 18),
+            label=target[:28] or "Selected",
+            duration=3.0,
+            color="sky",
+            coord_space="physical",
+        )
+        return await asyncio.to_thread(drag_screen_points, x1, y1, x2, y2, False)
+
     if act in ("hotkey", "press", "key"):
         hk = (target or text or "").strip()
         msg = await asyncio.to_thread(dispatch_system_hotkey, hk)
@@ -566,6 +717,203 @@ async def _run_screen_step(
         return f"Waited {ms}ms"
 
     return f"Unknown screen action: {act}"
+
+
+_CLICK_TYPE_REQUIRING_TARGET = frozenset({
+    "click", "double_click", "right_click",
+    "click_type", "click_and_type", "click_type_enter",
+    "search", "search_and_enter",
+})
+
+
+def _is_blocked_by_ambient_gate() -> Optional[str]:
+    """Returns a block reason if [AUDIO GATE] just discarded background noise with no newer user speech."""
+    try:
+        from core.state_machine import state_machine
+        if state_machine.was_recent_ambient_discard():
+            return "Blocked: recent audio was discarded by [AUDIO GATE] as background noise/hallucination. Stay silent."
+    except Exception:
+        pass
+    return None
+_VERIFY_SCREEN_ACTIONS = frozenset({
+    "click", "double_click", "right_click",
+    "click_type", "click_and_type", "click_type_enter",
+    "search", "search_and_enter", "type", "paste", "write", "hotkey",
+})
+
+
+def _validate_screen_step_args(act: str, target: str, coords: str, text: str) -> Optional[str]:
+    """Rejects blind click/type commands that have neither target nor coords."""
+    a = (act or "").strip().lower()
+    if a in _CLICK_TYPE_REQUIRING_TARGET and not (target or "").strip() and not (coords or "").strip():
+        return (
+            f"Refused blind '{a}': both 'target' and 'coords' are empty. "
+            "Specify a visible target label or coordinates before clicking/typing."
+        )
+    if a in ("type", "paste", "write") and not (text or ""):
+        return f"Refused empty '{a}': 'text' is required."
+    return None
+
+
+def _capture_screen_verify_snapshot() -> Dict[str, Any]:
+    """Captures active window title, URL (if browser), and grayscale PIL image for click verification."""
+    snap: Dict[str, Any] = {"title": "", "exe": "", "url": "", "rect": None, "img": None}
+    try:
+        details = get_active_window_details() or {}
+        snap["title"] = str(details.get("title") or "")
+        snap["rect"] = details.get("rect")
+    except Exception:
+        pass
+    try:
+        from skills.system_control.window_manager import get_active_window
+        snap["exe"] = str((get_active_window() or {}).get("exe") or "").lower()
+    except Exception:
+        pass
+    if snap["exe"] in {"chrome.exe", "msedge.exe", "opera.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "arc.exe"}:
+        try:
+            from skills.system_control.uia_engine import get_browser_address_bar_url
+            snap["url"] = get_browser_address_bar_url() or ""
+        except Exception:
+            pass
+    try:
+        import mss
+        from PIL import Image
+        with mss.mss() as sct:
+            mon = sct.monitors[0]
+            rect = snap.get("rect")
+            if rect and snap["title"] != "Desktop":
+                rl, rt, rr, rb = [int(v) for v in rect]
+                left = max(int(mon["left"]), rl)
+                top = max(int(mon["top"]), rt)
+                w = max(80, min(int(mon["width"]) - (left - int(mon["left"])), rr - left))
+                h = max(60, min(int(mon["height"]) - (top - int(mon["top"])), rb - top))
+            else:
+                mon1 = sct.monitors[1]
+                left, top, w, h = int(mon1["left"]), int(mon1["top"]), int(mon1["width"]), int(mon1["height"])
+            snap["capture_origin"] = (left, top, w, h)
+            raw = sct.grab({"left": left, "top": top, "width": w, "height": h})
+            snap["img"] = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").convert("L")
+    except Exception:
+        pass
+    return snap
+
+
+def _compute_pil_rms(img_a: Any, img_b: Any) -> float:
+    import math
+    from PIL import ImageChops
+    diff = ImageChops.difference(img_a, img_b)
+    hist = diff.histogram()
+    sq = sum(i * i * cnt for i, cnt in enumerate(hist))
+    return math.sqrt(sq / float(max(1, img_a.size[0] * img_a.size[1])))
+
+
+def _verify_screen_action_result(
+    before: Dict[str, Any],
+    after: Dict[str, Any],
+    act: str,
+    res_msg: str,
+) -> str:
+    """Appends honest verification status comparing before/after UI state, URL, and pixel delta."""
+    msg_low = (res_msg or "").lower()
+    if any(err in msg_low for err in ("unable to locate", "invalid ", "refused ", "aborted", "cancelled", "unknown screen")):
+        return res_msg
+
+    title_b = (before.get("title") or "").strip()
+    title_a = (after.get("title") or "").strip()
+    url_b = (before.get("url") or "").strip()
+    url_a = (after.get("url") or "").strip()
+    title_changed = bool(title_a and title_a != title_b)
+    url_changed = bool(url_a and url_a != url_b)
+
+    global_rms = 0.0
+    max_block_rms = 0.0
+    local_rms = 0.0
+
+    img_b = before.get("img")
+    img_a = after.get("img")
+    size_changed = False
+    if img_b is not None and img_a is not None:
+        size_changed = (img_b.size != img_a.size)
+        try:
+            thumb_b = img_b.resize((240, 144))
+            thumb_a = img_a.resize((240, 144))
+            global_rms = _compute_pil_rms(thumb_b, thumb_a)
+
+            # Check 6x4 spatial grid so small pill/checkbox toggles still register.
+            for gx in range(6):
+                for gy in range(4):
+                    box = (gx * 40, gy * 36, (gx + 1) * 40, (gy + 1) * 36)
+                    b_rms = _compute_pil_rms(thumb_b.crop(box), thumb_a.crop(box))
+                    if b_rms > max_block_rms:
+                        max_block_rms = b_rms
+
+            m = re.search(r"\((\d+)\s*,\s*(\d+)\)", res_msg or "")
+            origin = before.get("capture_origin")
+            if m and origin and not size_changed:
+                px, py = int(m.group(1)), int(m.group(2))
+                ox, oy, ow, oh = origin
+                rx, ry = px - ox, py - oy
+                if 0 <= rx <= ow and 0 <= ry <= oh:
+                    crop_box = (
+                        max(0, rx - 130),
+                        max(0, ry - 80),
+                        min(ow, rx + 130),
+                        min(oh, ry + 80),
+                    )
+                    if crop_box[2] - crop_box[0] >= 20 and crop_box[3] - crop_box[1] >= 20:
+                        local_rms = _compute_pil_rms(img_b.crop(crop_box), img_a.crop(crop_box))
+        except Exception:
+            pass
+
+    if url_changed or title_changed:
+        details = [f"title='{title_a[:45]}'"]
+        if url_changed:
+            details.append(f"url='{url_a[:80]}'")
+        return f"{res_msg} | [VERIFIED: navigation changed ({', '.join(details)})]"
+
+    if size_changed or global_rms >= 1.5 or max_block_rms >= 4.5 or local_rms >= 3.0:
+        peak = max(global_rms, max_block_rms, local_rms)
+        return f"{res_msg} | [VERIFIED: screen updated (pixel_delta={peak:.1f}, title='{title_a[:40]}')]"
+
+    return (
+        f"{res_msg} | [VERIFICATION WARNING: screen and clicked region showed NO visual or URL change after '{act}'. "
+        "Do NOT claim success! Re-scan with screen_awareness or use desktop_goal to find the real element.]"
+    )
+
+
+async def _run_verified_screen_step(
+    act: str,
+    target: str = "",
+    text: str = "",
+    coords: str = "",
+    press_enter: bool = False,
+) -> str:
+    """Validates args, executes `_run_screen_step`, and verifies UI state changed afterward."""
+    invalid = _validate_screen_step_args(act, target, coords, text)
+    if invalid:
+        return invalid
+
+    a = (act or "").strip().lower()
+    needs_verify = a in _VERIFY_SCREEN_ACTIONS
+    before = await asyncio.to_thread(_capture_screen_verify_snapshot) if needs_verify else None
+
+    res_msg = await _run_screen_step(
+        act=act,
+        target=target,
+        text=text,
+        coords=coords,
+        press_enter=press_enter,
+    )
+    if not needs_verify or before is None:
+        return res_msg
+
+    msg_low = (res_msg or "").lower()
+    if any(err in msg_low for err in ("unable to locate", "invalid ", "refused ", "aborted", "cancelled", "unknown screen")):
+        return res_msg
+
+    await asyncio.sleep(0.38 if a in ("click_type_enter", "search", "search_and_enter", "hotkey") else 0.30)
+    after = await asyncio.to_thread(_capture_screen_verify_snapshot)
+    return _verify_screen_action_result(before, after, a, res_msg)
 
 
 @function_tool()
@@ -591,7 +939,19 @@ async def screen_action(
         * 'sequence': Runs a JSON array of steps (passed in `steps` or `text`) strictly in order: [{"action":"click","target":"..."},{"action":"type","text":"..."},{"action":"hotkey","target":"enter"}].
     """
     act = (action or "").strip().lower()
+    blocked = _is_blocked_by_ambient_gate()
+    if blocked:
+        return blocked
+    epoch = get_action_epoch()
     async with _SCREEN_ACTION_LOCK:
+        if get_action_epoch() != epoch:
+            return "Screen action cancelled because a newer user interruption occurred."
+        if act not in ("sequence", "steps", "compound", "wait", "sleep", "scroll", "scroll_up", "scroll_down"):
+            from core.guardrails.loop_guard import loop_guard
+            win_title = (await asyncio.to_thread(get_active_window_details)).get("title", "")
+            lg = loop_guard.check_and_record("screen_action", act, target or coords or text[:40], win_title)
+            if not lg["allowed"]:
+                return lg["reason"]
         if act in ("sequence", "steps", "compound"):
             raw_steps = steps or text
             try:
@@ -602,9 +962,12 @@ async def screen_action(
                 return f"Invalid sequence JSON: {e}"
             results = []
             for idx, st in enumerate(parsed[:10]):
+                if get_action_epoch() != epoch:
+                    results.append(f"[{idx+1}] Aborted on interruption")
+                    break
                 if not isinstance(st, dict):
                     continue
-                res_s = await _run_screen_step(
+                res_s = await _run_verified_screen_step(
                     act=str(st.get("action", "")),
                     target=str(st.get("target", "")),
                     text=str(st.get("text", "")),
@@ -617,7 +980,7 @@ async def screen_action(
                     await asyncio.sleep(min(wait_ms, 3000) / 1000.0)
             return " | ".join(results)
 
-        return await _run_screen_step(
+        return await _run_verified_screen_step(
             act=act,
             target=target,
             text=text,
@@ -670,26 +1033,50 @@ async def screen_draw(
     - duration: Seconds before overlay dissolves (default 8.0; paper boards default >=45.0 unless pinned).
     - color: Tone name ('mint', 'coral', 'sky', 'butter', 'sun', 'lilac', 'violet', 'cyan', 'ink').
     """
-    action = (action or "circle").strip().lower()
+    raw_act_in = (action or "circle").strip().lower()
+    action = raw_act_in
     if action in ("clear", "reset", "erase"):
         broadcast_screen_clear()
         return "Cleared all screen drawings, annotations, and boards."
 
-    # Clean optional markdown fences and accidental Python-style kwargs/string coords inside ClickyDraw DSL
+    # Clean optional markdown fences, strokeWidth aliases, and accidental Python-style kwargs inside ClickyDraw DSL
     if code:
         code = _normalize_clicky_code(code)
+        code = re.sub(r"\bstrokeWidth\s*:", "size:", code)
+
+    if not (board or "").strip():
+        if raw_act_in == "plain_board":
+            board = "plain"
+        elif raw_act_in == "grid_board":
+            board = "grid"
+        elif raw_act_in == "lined_board":
+            board = "lined"
+        elif raw_act_in == "transparent_board":
+            board = "transparent"
+        elif raw_act_in == "blackboard":
+            board = "grid"
 
     action_aliases = {
         "whiteboard": "teach",
+        "board": "teach",
+        "plain_board": "teach",
+        "grid_board": "teach",
+        "lined_board": "teach",
+        "transparent_board": "teach",
+        "blackboard": "teach",
+        "chart": "teach",
+        "flowchart": "teach",
+        "graph": "teach",
         "explain": "teach",
         "lesson": "teach",
-        "diagram": "teach" if (board or title or chips) else "sketch",
+        "diagram": "teach" if (board or title or chips or len(code or "") > 120) else "sketch",
         "draw": "sketch" if code else "circle",
         "ring": "circle",
         "oval": "circle",
         "ellipse": "circle",
         "annotate": "circle",
         "rect": "box",
+        "rectangle": "box",
         "square": "box",
         "frame": "box",
         "point": "arrow",
@@ -1073,6 +1460,26 @@ async def phone_control(
     - action: 'connect_wireless' (target='phone_ip_address')
     """
     action = action.strip().lower()
+    blocked = _is_blocked_by_ambient_gate()
+    if blocked:
+        return blocked
+
+    # Prevent unprompted phone tool execution on bare conversational filler ("Ok.", "Cool", "Thanks")
+    try:
+        from core.state_machine import state_machine
+        last_raw, last_ts = state_machine.get_last_user_query()
+        last_q = re.sub(r"[^\w\s]", "", (last_raw or "").strip().lower()).strip()
+        if (
+            not safety_guard.has_pending()
+            and (time.time() - float(last_ts or 0.0)) <= 10.0
+            and last_q in {
+                "ok", "okay", "yes", "yeah", "yep", "alright", "cool", "sure",
+                "hmm", "hm", "uh huh", "got it", "nice", "thanks", "thank you"
+            }
+        ):
+            return f"Ignored unprompted phone_control('{action}') on brief acknowledgement '{last_q}'."
+    except Exception:
+        pass
 
     # --- TIER 1: SAFE — Auto-execute instantly ---
     if action in ("battery", "power", "charge", "charging"):
@@ -1183,9 +1590,10 @@ async def confirm_action(context: RunContext) -> str:
 @trace_tool
 async def cancel_action(context: RunContext) -> str:
     """
-    Cancels and discards the last guarded/sensitive action FRIDAY was holding for authorization.
+    Cancels and discards the last guarded/sensitive action FRIDAY was holding for authorization, and aborts queued UI actions.
     Call this ONLY when the user says 'no', 'cancel', 'don't', 'stop', 'abort', or 'never mind'.
     """
+    bump_action_epoch()
     return safety_guard.cancel_action()
 
 
@@ -1202,6 +1610,16 @@ async def window_control(context: RunContext, action: str, target: str = "") -> 
     """
     act = (action or "").strip().lower()
     tgt = (target or "").strip()
+    if act not in ("list", "open_windows", "show_windows", "active"):
+        blocked = _is_blocked_by_ambient_gate()
+        if blocked:
+            return blocked
+
+    if act in ("minimize", "min", "maximize", "max", "close", "kill", "switch", "focus", "restore", "bring_to_front"):
+        from core.guardrails.loop_guard import loop_guard
+        lg = loop_guard.check_and_record("window_control", act, tgt or "active", tgt or "active")
+        if not lg["allowed"]:
+            return lg["reason"]
 
     if act in ("list", "open_windows", "show_windows"):
         windows = await asyncio.to_thread(list_open_windows, True)
@@ -1349,5 +1767,137 @@ async def mcp_control(context: RunContext, action: str, server_name: str = "", t
         return await mcp_manager.add_server(server_name, cmd, args)
 
     return f"Unknown MCP action '{action}'. Available: list, call (server_name, tool_name, arguments), attach (server_name, command, args)."
+
+
+@function_tool()
+@trace_tool
+async def desktop_goal(
+    context: RunContext,
+    goal: str,
+    target_app: str = "",
+    mode: str = "action",
+) -> str:
+    """
+    Skydive-grade autonomous multi-step desktop workflow & visual guidance engine.
+    ALWAYS prefer ONE call to `desktop_goal` instead of slow turn-by-turn single `screen_action` calls whenever Sir asks for a multi-step desktop task:
+    - Example `mode='action'`: "Open Arnab's chat in WhatsApp, open the SM Unit 1 PDF, and highlight the preventive maintenance paragraph"
+    - Example `mode='guidance'`: "Show me how to export / split this clip without clicking for me"
+    Automatically combines WinRT OCR (~30ms), UIA, keyboard Ctrl+F navigation, smooth physical drag highlighting, human mouse-takeover safety, and Decision 2 verification.
+    """
+    blocked = _is_blocked_by_ambient_gate()
+    if blocked:
+        return blocked
+    from core.desktop_operator import run_desktop_goal
+    epoch = get_action_epoch()
+    res = await run_desktop_goal(
+        goal=goal,
+        mode=mode,
+        target_app=target_app,
+        is_cancelled_fn=lambda: get_action_epoch() != epoch,
+    )
+    steps_brief = " -> ".join(res.get("steps_taken") or [])
+    if steps_brief:
+        return f"{res.get('message', '')} [Steps: {steps_brief}]"
+    return str(res.get("message", "Done."))
+
+
+@function_tool()
+@trace_tool
+async def automation_rule(
+    context: RunContext,
+    action: str,
+    trigger: str = "",
+    task: str = "",
+) -> str:
+    """
+    Skydive-style custom trigger rules ('whenever I say/do X -> run Y').
+    - action: 'add' | 'list' | 'remove'
+    - trigger: phrase or cue (e.g. 'wrap up work' or 'study mode')
+    - task: instruction/workflow to trigger automatically via Decision 2
+    """
+    from core.decision_router import decision_router
+    act = (action or "list").strip().lower()
+    if act in ("add", "create", "set"):
+        if not trigger.strip() or not task.strip():
+            return "Please specify both `trigger` and `task` to save an automation rule."
+        rule = decision_router.rules.add_rule(trigger.strip(), task.strip())
+        return f"Saved trigger rule ({rule['id']}): whenever '{rule['trigger']}' -> {rule['action']}."
+    if act in ("remove", "delete", "clear"):
+        ok = decision_router.rules.remove_rule(trigger or task)
+        return "Removed trigger rule." if ok else "No matching trigger rule found."
+    rules = decision_router.rules.list_rules()
+    if not rules:
+        return "No custom trigger rules saved yet."
+    return "Active Trigger Rules:\n" + "\n".join(f"- [{r['id']}] '{r['trigger']}' -> {r['action']}" for r in rules)
+
+
+@function_tool()
+@trace_tool
+async def capture_focus(
+    context: RunContext,
+    mode: str = "region",
+    query: str = "Inspect what is shown here in detail.",
+    x: int = 0,
+    y: int = 0,
+    w: int = 0,
+    h: int = 0,
+    seconds: float = 2.0,
+) -> str:
+    """
+    Skydive smart visual capture tool:
+    - mode='region': High-resolution crop capture of specific screen coordinates (x, y, w, h) to read tiny PDF formulas or charts.
+    - mode='clip': Short 2-second multi-frame screen clip (x, y, w, h optional) to diagnose animations, UI flashes, or progress.
+    - mode='camera' / 'desk': Captures a still frame from Sir's webcam/desk camera to turn handwritten sketches or paper notes into tasks/diagrams.
+    """
+    import io
+    from google.genai import types
+    from core.vision.screen_engine import (
+        capture_region_image,
+        capture_screen_clip_frames,
+        capture_webcam_frame,
+        get_gemini_client,
+        _ordered_vision_models,
+        _record_model_failure,
+    )
+
+    m = (mode or "region").strip().lower()
+    client = get_gemini_client()
+    parts = [query or "Describe what is visible and extract key actionable text/items."]
+
+    if m in ("camera", "desk", "webcam", "paper"):
+        cam_path = await asyncio.to_thread(capture_webcam_frame)
+        if not cam_path:
+            return "No webcam or desk camera was detected on this PC."
+        with open(cam_path, "rb") as f:
+            parts.append(types.Part.from_bytes(data=f.read(), mime_type="image/jpeg"))
+    elif m in ("clip", "video", "frames"):
+        region = (x, y, w, h) if (w > 40 and h > 40) else None
+        frames = await asyncio.to_thread(capture_screen_clip_frames, region, seconds, 2.5)
+        for im in frames[:6]:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=80)
+            parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+    else:
+        if w <= 20 or h <= 20:
+            return "Please specify region dimensions (x, y, w, h) or use mode='clip'/'camera'."
+        im = await asyncio.to_thread(capture_region_image, x, y, w, h)
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="JPEG", quality=88)
+        parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+
+    for model_name in _ordered_vision_models():
+        try:
+            resp = await asyncio.to_thread(
+                client.models.generate_content,
+                model=model_name,
+                contents=parts,
+                config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=600),
+            )
+            if resp and resp.text:
+                return resp.text.strip()
+        except Exception as e:
+            _record_model_failure(model_name, e)
+    return "Focused capture vision analysis failed; please retry."
+
 
 

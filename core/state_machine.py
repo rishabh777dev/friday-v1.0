@@ -152,10 +152,32 @@ class FridayStateMachine:
         with self._lock:
             self._last_user_query = query.strip()
             self._last_user_query_time = time.time()
+            self._ambient_discard_until = 0.0
 
     def get_last_user_query(self) -> tuple[str, float]:
         with self._lock:
             return getattr(self, "_last_user_query", ""), getattr(self, "_last_user_query_time", 0.0)
+
+    def mark_ambient_discard(self, ttl_s: float = 5.0) -> None:
+        """Marks a recent [AUDIO GATE] discard so phantom tool calls from Gemini Live are blocked."""
+        with self._lock:
+            now = time.time()
+            last_real = getattr(self, "_last_user_query_time", 0.0)
+            if (now - last_real) > 1.5:
+                self._ambient_discard_until = now + float(ttl_s)
+
+    def clear_ambient_discard(self) -> None:
+        with self._lock:
+            self._ambient_discard_until = 0.0
+
+    def was_recent_ambient_discard(self) -> bool:
+        with self._lock:
+            now = time.time()
+            until = getattr(self, "_ambient_discard_until", 0.0)
+            last_real = getattr(self, "_last_user_query_time", 0.0)
+            if last_real > 0 and (now - last_real) <= 1.5:
+                return False
+            return now < until
 
 # Global singleton instance
 state_machine = FridayStateMachine()

@@ -26,6 +26,7 @@ TRANSIENT_TITLES = {
     "action center",
     "notification center",
     "windows default lock screen",
+    "toolbarhiddenwindow",
 }
 
 
@@ -54,20 +55,27 @@ class LiveContextManager:
         title = active.get("title", "")
         exe = active.get("exe", "")
 
-        def _is_ignored_win(t: str) -> bool:
+        def _is_ignored_win(t: str, ex: str = "") -> bool:
             low = (t or "").strip().lower()
-            return "friday dynamic island" in low or low in TRANSIENT_TITLES
+            ex_l = (ex or "").strip().lower()
+            return (
+                "friday dynamic island" in low
+                or "friday screen overlay" in low
+                or low in TRANSIENT_TITLES
+                or ex_l in {"mspcmanager.exe", "wispr flow.exe", "wisprflow.exe", "friday.exe"}
+            )
 
-        # If HUD or transient shell overlay (Task Switching / Program Manager) holds focus, pick top real window
-        if not hwnd or _is_ignored_win(title):
+        # If HUD or transient shell overlay (Task Switching / Program Manager / MSPCManager) holds focus, pick top real window
+        if not hwnd or _is_ignored_win(title, exe):
             for w in list_open_windows(include_minimized=False):
                 wt = w.get("title") or ""
-                if not _is_ignored_win(wt):
+                we = w.get("exe") or ""
+                if not _is_ignored_win(wt, we):
                     hwnd = w["hwnd"]
                     title = wt
-                    exe = w["exe"]
+                    exe = we
                     break
-            if _is_ignored_win(title) and self._last_snapshot.get("title"):
+            if _is_ignored_win(title, exe) and self._last_snapshot.get("title"):
                 return dict(self._last_snapshot)
 
         url = ""

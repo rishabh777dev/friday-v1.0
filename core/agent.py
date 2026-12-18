@@ -50,10 +50,12 @@ from core.diagnostic_logger import log_user_turn, log_agent_turn, BOLD, GREEN, C
 # Consolidated High-Speed Tool Routers
 from core.unified_tools import (
     get_datetime, screen_awareness, screen_action, screen_draw,
+    desktop_goal, automation_rule, capture_focus,
     system_control, media_control, browser_control, search_web,
     memory_control, comms_and_reminders, phone_control,
     confirm_action, cancel_action,
-    window_control, second_brain, mcp_control
+    window_control, second_brain, mcp_control,
+    bump_action_epoch,
 )
 
 from core.ui_bridge import (
@@ -83,10 +85,35 @@ IVR_DISCARD_PATTERNS = [
     "call waiting",
 ]
 
+_NON_TARGET_SCRIPT_RE = re.compile(
+    r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF"  # Hangul
+    r"\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF"   # Japanese Kana & CJK Han
+    r"\u0600-\u06FF\u0400-\u04FF]"                # Arabic & Cyrillic
+)
+_AMBIENT_ROMANCE_RE = re.compile(r"[¿¡ãõñçàèéìòù]")
+_AMBIENT_FILLER_SINGLE = {"ciao", "vehicle", "sim", "oui", "merci", "gracias", "hola", "namaste"}
+_STOP_ACTION_RE = re.compile(r"\b(?:stop|cancel|abort|ruko|band\s*karo|mat\s*karo)\b", re.IGNORECASE)
+
+
 def _is_ambient_ivr(text: str) -> bool:
-    """Detects whether user audio transcript is an automated phone IVR or background recording."""
-    lower = text.lower()
-    return any(p in lower or p in text for p in IVR_DISCARD_PATTERNS)
+    """Detects automated phone IVR, music/video non-target script leaks, or stray single-word ambient hallucinations."""
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    lower = clean.lower()
+    if any(p in lower or p in clean for p in IVR_DISCARD_PATTERNS):
+        return True
+    if "friday" in lower:
+        return False
+    # Filter Hangul / Kana / CJK / Arabic / Cyrillic hallucinations from background music/videos
+    if _NON_TARGET_SCRIPT_RE.search(clean):
+        return True
+    words = lower.split()
+    if len(words) <= 6 and _AMBIENT_ROMANCE_RE.search(lower):
+        return True
+    if len(words) == 1 and re.sub(r"[^\w]", "", words[0]) in _AMBIENT_FILLER_SINGLE:
+        return True
+    return False
 
 # Patterns for closing corporate filler taglines to scrub from output
 FILLER_ENDING_PATTERNS = [
@@ -114,8 +141,8 @@ STANDBY_CHATTER_PATTERNS = [
 
 def _scrub_agent_text(content: str) -> str:
     """Defense-in-depth: removes raw tool syntax, closing filler, and chatty standby promises."""
-    cleaned = re.sub(r"```[\w]*\s*(?:system_control|window_control|phone_control|browser_control|media_control|screen_draw)[^`]*```", "", content, flags=re.DOTALL)
-    cleaned = re.sub(r"`(?:system_control|window_control|phone_control|browser_control|media_control|get_datetime|screen_draw)[^`]*`", "", cleaned)
+    cleaned = re.sub(r"```[\w]*\s*(?:system_control|window_control|phone_control|browser_control|media_control|screen_draw|desktop_goal|automation_rule|capture_focus)[^`]*```", "", content, flags=re.DOTALL)
+    cleaned = re.sub(r"`(?:system_control|window_control|phone_control|browser_control|media_control|get_datetime|screen_draw|desktop_goal|automation_rule|capture_focus)[^`]*`", "", cleaned)
     for pattern in FILLER_ENDING_PATTERNS:
         cleaned = re.sub(pattern, ".", cleaned, flags=re.IGNORECASE).strip()
     for pattern in STANDBY_CHATTER_PATTERNS:
@@ -242,6 +269,9 @@ class Assistant(Agent):
                 screen_awareness,
                 screen_action,
                 screen_draw,
+                desktop_goal,
+                automation_rule,
+                capture_focus,
                 system_control,
                 media_control,
                 browser_control,
@@ -258,11 +288,19 @@ class Assistant(Agent):
         )
 
     async def realtime_audio_output_node(self, audio, model_settings):
-        """Hardware-level audio output gate: drops frames when in Standby or Privacy mode."""
-        async for frame in audio:
-            if state_machine.is_silent:
-                continue
-            yield frame
+        """Hardware-level audio output gate: drops frames when in Standby or Privacy mode, and signals onset."""
+        emitted_onset = False
+        try:
+            async for frame in audio:
+                if state_machine.is_silent:
+                    continue
+                if not emitted_onset:
+                    emitted_onset = True
+                    broadcast_command("audio_onset")
+                yield frame
+        finally:
+            if emitted_onset:
+                broadcast_command("audio_idle")
 
 last_interaction_time = time.monotonic()
 
@@ -436,11 +474,34 @@ async def rtc_session(ctx: agents.JobContext):
             log.debug(f"🔇 [PROACTIVE OBSERVER] Alert suppressed due to silent mode: {msg}")
 
     asyncio.create_task(proactive_observer.start(_on_proactive_alert))
+    is_console_mode = getattr(cli.AgentsConsole.get_instance(), "enabled", False)
+    smooth_audio_output: SmoothRoomAudioOutput | None = None
+    smooth_pub_task: asyncio.Task | None = None
 
     # Bidirectional AGUI action handler (controls triggered from Electron Notch Card)
     def _on_ui_action(payload: dict):
         nonlocal last_voice_choice
         act = (payload.get("action") or "").lower()
+        if act == "barge_in":
+            def _handle_barge_in():
+                bump_action_epoch()
+                try:
+                    from core.guardrails.loop_guard import loop_guard
+                    loop_guard.reset()
+                except Exception:
+                    pass
+                broadcast_command("board_pause")
+                if smooth_audio_output is not None:
+                    try:
+                        smooth_audio_output.clear_buffer()
+                    except Exception:
+                        pass
+                try:
+                    session.interrupt()
+                except Exception:
+                    pass
+            session_loop.call_soon_threadsafe(_handle_barge_in)
+            return
         if payload.get("type") == "ui_config":
             cfg = payload.get("config") or {}
             log.info(f"⚙️ [AGUI] Applied live UI config: {list(cfg.keys())}")
@@ -604,6 +665,7 @@ async def rtc_session(ctx: agents.JobContext):
         nonlocal current_user_st
         current_user_st = getattr(event, "new_state", "idle")
         if current_user_st == "speaking" and current_agent_st == "speaking":
+            bump_action_epoch()
             broadcast_command("board_pause")
         elif current_user_st != "speaking" and current_agent_st == "speaking" and not state_machine.is_silent:
             broadcast_command("board_resume")
@@ -624,13 +686,26 @@ async def rtc_session(ctx: agents.JobContext):
 
         # Run instant local hard-gating even on partial transcripts so silent/IVR commands stop speech cleanly
         if _is_ambient_ivr(text_clean):
+            state_machine.mark_ambient_discard()
             if is_final:
-                log.info(f"🔇 [AUDIO GATE] Filtered ambient phone IVR: '{text_clean[:40]}...'")
+                log.info(f"🔇 [AUDIO GATE] Filtered ambient/noise transcript: '{text_clean[:40]}...'")
             try:
                 session.clear_user_turn()
             except Exception:
                 pass
             return
+
+        if not state_machine.is_muted and not state_machine.is_standby:
+            state_machine.clear_ambient_discard()
+
+        if _STOP_ACTION_RE.search(text_clean):
+            bump_action_epoch()
+            try:
+                from core.guardrails.loop_guard import loop_guard
+                loop_guard.reset()
+            except Exception:
+                pass
+            broadcast_command("board_pause")
 
         if state_machine.is_muted:
             if _is_wake_command(text_clean) and is_final:
@@ -685,6 +760,23 @@ async def rtc_session(ctx: agents.JobContext):
             state_machine.set_last_user_query(text_clean)
             if not is_tool_running():
                 broadcast_state("solving", text=text_clean)
+            try:
+                from core.decision_router import decision_router
+                async def _classify_turn_bg(utt: str):
+                    res = await decision_router.route_turn(utt)
+                    for m in res.get("matched_rules") or []:
+                        rule = m.get("rule") or {}
+                        if rule.get("action"):
+                            log.info(f"⚡ [TriggerRule] '{rule.get('trigger')}' -> {rule.get('action')}")
+                            try:
+                                session.generate_reply(
+                                    instructions=f"Custom Trigger Rule '{rule.get('trigger')}' matched (confidence {m.get('prob', 0.9):.2f}). Proactively execute: {rule.get('action')}"
+                                )
+                            except Exception:
+                                pass
+                session_loop.call_soon_threadsafe(lambda u=text_clean: asyncio.create_task(_classify_turn_bg(u)))
+            except Exception:
+                pass
 
     @session.on("conversation_item_added")
     def on_item_added(event):
@@ -708,6 +800,7 @@ async def rtc_session(ctx: agents.JobContext):
             if scrubbed:
                 log_agent_turn(scrubbed)
                 broadcast_transcript("assistant", scrubbed)
+                broadcast_command("spoken_words", {"words": len(scrubbed.split())})
                 if not is_tool_running():
                     broadcast_state("speaking", text=scrubbed)
                 if last_final_user_text:
@@ -762,16 +855,12 @@ async def rtc_session(ctx: agents.JobContext):
             except Exception:
                 await asyncio.sleep(10.0)
 
-    is_console_mode = getattr(cli.AgentsConsole.get_instance(), "enabled", False)
-    smooth_audio_output: SmoothRoomAudioOutput | None = None
-    smooth_pub_task: asyncio.Task | None = None
-
     start_kwargs = {
         "room": ctx.room,
         "agent": assistant_agent,
     }
     if not is_console_mode:
-        smooth_audio_output = SmoothRoomAudioOutput(ctx.room, queue_size_ms=800)
+        smooth_audio_output = SmoothRoomAudioOutput(ctx.room, queue_size_ms=420)
         session.output.audio = smooth_audio_output
         # Chromium/Electron already performs client-side AEC, NS, and AGC; avoid stacking double filters
         start_kwargs["room_options"] = room_io.RoomOptions(
@@ -799,6 +888,20 @@ async def rtc_session(ctx: agents.JobContext):
     print(f"\n{GREEN}{BOLD}✨ FRIDAY IS ONLINE & READY (LiveKit WebRTC + Gemini Live API Active){RESET}\n", flush=True)
     broadcast_state("breathing", text="Online and ready, Sir.")
 
+    async def _warm_fast_engines():
+        try:
+            from skills.system_control.ocr_engine import ensure_ocr_ready
+            await asyncio.to_thread(ensure_ocr_ready)
+        except Exception:
+            pass
+        try:
+            from core.decision_router import decision_router
+            await decision_router.warm_up()
+        except Exception:
+            pass
+
+    warm_task = asyncio.create_task(_warm_fast_engines())
+
     async def _live_context_watcher():
         """Silently pushes debounced live desktop window + browser URL + memory updates when focus settles."""
         nonlocal last_ctx_sig
@@ -818,17 +921,19 @@ async def rtc_session(ctx: agents.JobContext):
                 if new_sig == last_ctx_sig:
                     pending_sig = None
                     continue
-                if new_sig != pending_sig:
-                    pending_sig = new_sig
-                    continue
-                now_mono = time.monotonic()
-                if now_mono - last_push_ts < 5.0:
-                    continue
+                # live_context cache is already refreshed for `[LIVE DESKTOP: ...]` tool footers;
+                # only push mid-session update_instructions() when ambient standby notes or alerts change.
+                notes_or_alerts_changed = new_sig[4:] != last_ctx_sig[4:]
                 last_ctx_sig = new_sig
                 pending_sig = None
+                if not notes_or_alerts_changed:
+                    continue
+                now_mono = time.monotonic()
+                if now_mono - last_push_ts < 15.0:
+                    continue
                 last_push_ts = now_mono
                 await assistant_agent.update_instructions(new_instructions)
-                log.debug(f"🔄 [LIVE CONTEXT] Synced instruction context (win/url={new_sig[1][:30]} | {new_sig[2][:40]})")
+                log.debug(f"🔄 [LIVE CONTEXT] Synced instruction alerts/notes ({new_sig[4:]})")
             except asyncio.CancelledError:
                 break
             except Exception as ce:
