@@ -12,6 +12,30 @@ export function extractClickyChips(rawCode) {
   return chips;
 }
 
+const EXTRA_COLORS = {
+  gray: 'grey',
+  grey: 'grey',
+  silver: '#A1A7B3',
+  metallic: '#9BA3B0',
+  steel: '#8E97A4',
+  cyan: '#22D3EE',
+  amber: 'sun',
+  yellow: 'sun',
+  gold: 'sun',
+  black: 'ink',
+  dark: 'ink',
+  green: 'mint',
+  purple: 'violet',
+  blue: 'sky',
+};
+
+function normalizeColorToken(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  const key = trimmed.toLowerCase().replace(/[\s_-]+/g, '');
+  return EXTRA_COLORS[key] || trimmed;
+}
+
 export function buildClickyFragment(rawCode) {
   let body = String(rawCode || '').trim();
   // Strip markdown code fences if the model wrapped its ClickyDraw snippet in ```js / ```
@@ -22,44 +46,102 @@ export function buildClickyFragment(rawCode) {
       return `{${inner}}`;
     }
     let out = inner;
-    const colMatch = inner.match(/color\s*:\s*(['"][^'"]+['"])/i);
-    const colVal = colMatch ? colMatch[1] : null;
-    if (colVal) {
-      out = out.replace(/color\s*:\s*['"][^'"]+['"]/gi, `tone: ${colVal}`);
+    const colMatch = inner.match(/color\s*:\s*(['"])([^'"]+)\1/i);
+    const normCol = colMatch ? normalizeColorToken(colMatch[2]) : null;
+    if (normCol) {
+      out = out.replace(/color\s*:\s*(['"])[^'"]+\1/gi, `tone: ${JSON.stringify(normCol)}`);
     }
     if (/fill\s*:\s*true/i.test(out)) {
-      out = out.replace(/fill\s*:\s*true/gi, `fill: ${colVal || "'butter'"}`);
+      out = out.replace(/fill\s*:\s*true/gi, `fill: ${normCol ? JSON.stringify(normCol) : "'butter'"}`);
     }
     return `{${out}}`;
   });
 }
 
 // ClickyDraw v1.6 compatibility preamble so both official primitives (rect, text, arrow([[a],[b]]))
-// AND higher-level helpers (box, 2-arg/4-num arrow & line, string color shorthands, chip) run cleanly.
+// AND higher-level helpers (box, 2-arg/4-num arrow, line & curve, graph axes/box, color aliases, chip) run cleanly.
 export function buildClickyProgram(rawCode) {
   const body = buildClickyFragment(rawCode);
 
   const preamble = `
 var __activeTone = null;
+var __colorMap = ${JSON.stringify(EXTRA_COLORS)};
+var __normColor = function(c) {
+  if (typeof c !== 'string') return c;
+  var t = c.trim();
+  var k = t.toLowerCase().replace(/[\\s_-]+/g, '');
+  return __colorMap[k] || t;
+};
 var __nums = function(s) {
   if (typeof s !== 'string') return null;
   var m = s.match(/-?\\d+(?:\\.\\d+)?/g);
   return m ? m.map(Number) : null;
 };
+var __toPairs = function(input) {
+  if (typeof input === 'string') {
+    var ns = __nums(input);
+    if (!ns) return [];
+    var sp = [];
+    for (var i = 0; i + 1 < ns.length; i += 2) sp.push([ns[i], ns[i + 1]]);
+    return sp;
+  }
+  if (!Array.isArray(input)) return [];
+  if (input.length >= 2 && typeof input[0] === 'number') {
+    var out = [];
+    for (var j = 0; j + 1 < input.length; j += 2) {
+      var x = Number(input[j]), y = Number(input[j + 1]);
+      if (isFinite(x) && isFinite(y)) out.push([x, y]);
+    }
+    return out;
+  }
+  var clean = [];
+  for (var k = 0; k < input.length; k++) {
+    var p = input[k];
+    if (Array.isArray(p) && p.length >= 2 && isFinite(Number(p[0])) && isFinite(Number(p[1]))) {
+      clean.push([Number(p[0]), Number(p[1])]);
+    } else if (p && typeof p === 'object' && isFinite(Number(p.x)) && isFinite(Number(p.y))) {
+      clean.push([Number(p.x), Number(p.y)]);
+    }
+  }
+  return clean;
+};
 var __normOpts = function(o, fallbackTone) {
   var res = (typeof o === 'string') ? { tone: o } : (o ? Object.assign({}, o) : {});
-  if ((res.color || res.stroke) && !res.tone) {
-    res.tone = res.color || res.stroke;
+  if ((res.color || res.stroke || res.border) && !res.tone) {
+    res.tone = res.color || res.stroke || res.border;
     delete res.color;
   }
+  if (res.strokeWidth != null && res.size == null) {
+    var sw = Number(res.strokeWidth);
+    if (isFinite(sw) && sw > 0) res.size = sw;
+  }
+  if (res.dashed != null && res.dash == null) res.dash = res.dashed;
+  if (res.opacity != null && res.alpha == null && isFinite(Number(res.opacity))) res.alpha = Number(res.opacity);
+  if (res.fill === true) res.fill = res.tone || fallbackTone || 'butter';
+  if (res.tone) res.tone = __normColor(res.tone);
+  if (typeof res.fill === 'string') res.fill = __normColor(res.fill);
+  if (typeof res.labelTone === 'string') res.labelTone = __normColor(res.labelTone);
   if (!res.tone) {
-    if (fallbackTone) res.tone = fallbackTone;
-    else if (__activeTone) res.tone = __activeTone;
+    if (fallbackTone) res.tone = __normColor(fallbackTone);
+    else if (__activeTone) res.tone = __normColor(__activeTone);
   }
   return res;
 };
+var __emitStrokeLabel = function(pts, o) {
+  if (!o || !o.label || !Array.isArray(pts) || pts.length === 0) return;
+  var idx = Math.floor(pts.length / 2);
+  var p = pts[idx] || pts[0];
+  if (Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])) {
+    text(p[0] + 10, p[1] - 12, String(o.label), {
+      anchor: 'start',
+      size: o.labelSize || 16,
+      weight: 600,
+      tone: o.labelTone || o.tone || 'ink',
+    });
+  }
+};
 var color = function(c) {
-  __activeTone = (typeof c === 'string' && c.trim()) ? c.trim() : null;
+  __activeTone = (typeof c === 'string' && c.trim()) ? __normColor(c) : null;
 };
 var pen = color;
 var chip = function() {};
@@ -77,35 +159,112 @@ text = (function(orig) {
 var __origArrow = arrow;
 arrow = (function(orig) {
   return function(a, b, c, d, e) {
-    if (typeof a === 'string') {
-      var ns = __nums(a);
-      if (ns && ns.length >= 4) return orig([[ns[0], ns[1]], [ns[2], ns[3]]], __normOpts(b));
-    }
+    var pts = null, opts = null;
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && typeof d === 'number') {
-      return orig([[a, b], [c, d]], __normOpts(e));
+      pts = [[a, b], [c, d]]; opts = __normOpts(e);
+    } else if (Array.isArray(a) && Array.isArray(b) && typeof b[0] === 'number') {
+      pts = [a, b]; opts = __normOpts(c);
+    } else {
+      pts = __toPairs(a); opts = __normOpts(b);
     }
-    if (Array.isArray(a) && Array.isArray(b) && typeof b[0] === 'number') {
-      return orig([a, b], __normOpts(c));
-    }
-    return orig(a, __normOpts(b));
+    if (pts.length < 2) return null;
+    var res = orig(pts, opts);
+    __emitStrokeLabel(pts, opts);
+    return res;
   };
 })(__origArrow);
 var __origLine = line;
 line = (function(orig) {
   return function(a, b, c, d, e) {
-    if (typeof a === 'string') {
-      var ns = __nums(a);
-      if (ns && ns.length >= 4) return orig([[ns[0], ns[1]], [ns[2], ns[3]]], __normOpts(b));
-    }
+    var pts = null, opts = null;
     if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && typeof d === 'number') {
-      return orig([[a, b], [c, d]], __normOpts(e));
+      pts = [[a, b], [c, d]]; opts = __normOpts(e);
+    } else if (Array.isArray(a) && Array.isArray(b) && typeof b[0] === 'number') {
+      pts = [a, b]; opts = __normOpts(c);
+    } else {
+      pts = __toPairs(a); opts = __normOpts(b);
     }
-    if (Array.isArray(a) && Array.isArray(b) && typeof b[0] === 'number') {
-      return orig([a, b], __normOpts(c));
-    }
-    return orig(a, __normOpts(b));
+    if (pts.length < 2) return null;
+    var res = orig(pts, opts);
+    __emitStrokeLabel(pts, opts);
+    return res;
   };
 })(__origLine);
+var __origCurve = curve;
+curve = (function(orig) {
+  return function() {
+    var args = Array.prototype.slice.call(arguments);
+    var opts = {};
+    var pts = [];
+    if (args.length >= 4 && typeof args[0] === 'number') {
+      var raw = [];
+      for (var i = 0; i < args.length; i++) {
+        if (typeof args[i] === 'number') raw.push(args[i]);
+        else { opts = args[i] || {}; break; }
+      }
+      pts = __toPairs(raw);
+    } else {
+      pts = __toPairs(args[0]);
+      opts = args[1] || {};
+    }
+    opts = __normOpts(opts);
+    if (pts.length < 2) return null;
+    var res = orig(pts, opts);
+    __emitStrokeLabel(pts, opts);
+    return res;
+  };
+})(__origCurve);
+var __origGraph = graph;
+graph = (function(orig) {
+  return function(gx, gy, gw, gh, o) {
+    if (Array.isArray(gx) || Array.isArray(gy)) {
+      var opts = __normOpts(typeof gw === 'object' ? gw : (o || {}), 'sky');
+      var p1 = __toPairs(gx);
+      var p2 = __toPairs(gy);
+      var axTone = opts.tone || 'sky';
+      if (p1.length >= 2) __origArrow(p1, { tone: axTone, size: 2, head: 8, piece: 'graph' });
+      if (p2.length >= 2) __origArrow(p2, { tone: axTone, size: 2, head: 8, piece: 'graph' });
+      if (opts.yLabel && p1.length >= 1) {
+        var topP = p1.slice().sort(function(a, b) { return a[1] - b[1]; })[0];
+        text(topP[0] - 12, topP[1] - 10, String(opts.yLabel), { anchor: 'end', size: opts.labelSize || 17, tone: axTone });
+      }
+      if (opts.xLabel && p2.length >= 1) {
+        var rightP = p2.slice().sort(function(a, b) { return b[0] - a[0]; })[0];
+        text(rightP[0] + 12, rightP[1] + 6, String(opts.xLabel), { anchor: 'start', size: opts.labelSize || 17, tone: axTone });
+      }
+      var all = p1.concat(p2);
+      var xs = all.map(function(p) { return p[0]; }), ys = all.map(function(p) { return p[1]; });
+      var minX = xs.length ? Math.min.apply(null, xs) : 200;
+      var maxX = xs.length ? Math.max.apply(null, xs) : 700;
+      var minY = ys.length ? Math.min.apply(null, ys) : 200;
+      var maxY = ys.length ? Math.max.apply(null, ys) : 600;
+      return {
+        box: { x: minX, y: minY, w: Math.max(100, maxX - minX), h: Math.max(100, maxY - minY) },
+        origin: [(minX + maxX) / 2, (minY + maxY) / 2],
+        plot: function(fn, po) {
+          po = __normOpts(po || {});
+          if (Array.isArray(fn)) {
+            var pairs = __toPairs(fn);
+            if (pairs.length >= 2) return curve(pairs, po);
+          }
+          return null;
+        },
+        line: function(a, b, po) { return line(a, b, po); },
+        shift: function() { return null; },
+        cross: function() { return null; },
+        point: function() { return null; },
+      };
+    }
+    return orig(gx, gy, gw, gh, __normOpts(o));
+  };
+})(__origGraph);
+var __origHighlight = highlight;
+highlight = (function(orig) {
+  return function(a, b, c, d, o) {
+    if (typeof a === 'number') return orig(a, b, c, d, __normOpts(o, 'butter'));
+    return orig(a, __normOpts(b, 'butter'));
+  };
+})(__origHighlight);
 var __origCircle = circle;
 circle = (function(orig) {
   return function(x, y, r, o) {
@@ -186,6 +345,18 @@ var box = function(x, y, w, h, o) {
   }
 };
 var square = function(x, y, s, o) { return box(x, y, s, s, o); };
+if (typeof restyle === 'function') {
+  var __origRestyle = restyle;
+  restyle = function(id, o) {
+    return __origRestyle(id, __normOpts(o));
+  };
+}
+if (typeof recolor === 'function') {
+  var __origRecolor = recolor;
+  recolor = function(id, c) {
+    return __origRecolor(id, typeof c === 'string' ? __normColor(c) : __normOpts(c));
+  };
+}
 `;
   return preamble + '\n' + body;
 }

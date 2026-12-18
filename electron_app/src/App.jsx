@@ -112,10 +112,20 @@ function FridayHudApp() {
   const [config, setConfig] = useState(loadSavedConfig);
   const [commandInput, setCommandInput] = useState('');
   const [dprValue, setDprValue] = useState(window.devicePixelRatio || 1);
+  const [orbAudioLevel, setOrbAudioLevel] = useState(0);
 
   const wsRef = useRef(null);
   const roomRef = useRef(null);
   const audioElementsRef = useRef(new Map());
+  const audioCtxRef = useRef(null);
+  const speakerGainRef = useRef(null);
+  const speakerAnalyserRef = useRef(null);
+  const speakerSourcesRef = useRef(new Map());
+  const micAnalyserRef = useRef(null);
+  const micSourceRef = useRef(null);
+  const bargeStartRef = useRef(0);
+  const lastBargeSentRef = useRef(0);
+  const duckedByBargeRef = useRef(false);
   const collapseTimerRef = useRef(null);
   const expandFrameRef = useRef(null);
   const notchCenterRef = useRef(null);
@@ -176,6 +186,40 @@ function FridayHudApp() {
         }
       }, 470);
     }
+  };
+
+  const ensureAudioPipeline = () => {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const ctx = new AC({ latencyHint: 'interactive' });
+      const gain = ctx.createGain();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.65;
+      gain.gain.value = (actionRef.current === 'muted' || actionRef.current === 'standby') ? 0 : 1;
+      gain.connect(analyser);
+      analyser.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      speakerGainRef.current = gain;
+      speakerAnalyserRef.current = analyser;
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  };
+
+  const setSpeakerGainSmooth = (targetGain, fadeSec = 0.04) => {
+    const ctx = audioCtxRef.current;
+    const g = speakerGainRef.current;
+    if (!ctx || !g) return;
+    try {
+      const now = ctx.currentTime;
+      g.gain.cancelScheduledValues(now);
+      g.gain.setValueAtTime(g.gain.value, now);
+      g.gain.linearRampToValueAtTime(targetGain, now + fadeSec);
+    } catch (_) {}
   };
 
   const sendUiAction = (action, extra = {}) => {
@@ -272,9 +316,16 @@ function FridayHudApp() {
               }
 
               const isSilent = rawState === 'muted' || rawState === 'standby';
+              if (isSilent) {
+                duckedByBargeRef.current = false;
+                setSpeakerGainSmooth(0.0, 0.04);
+              } else if (rawState === 'speaking' || !duckedByBargeRef.current) {
+                duckedByBargeRef.current = false;
+                setSpeakerGainSmooth(1.0, 0.03);
+              }
               audioElementsRef.current.forEach((el) => {
                 try {
-                  el.muted = isSilent;
+                  el.muted = speakerSourcesRef.current.size > 0 ? true : isSilent;
                 } catch (e) {}
               });
             } else if (data.type === 'ui_config' && data.config) {
@@ -329,6 +380,12 @@ function FridayHudApp() {
               } else if ((data.command === 'overlay_clear' || data.command === 'clear_screen')) {
                 clearOverlayTimers();
                 setOverlayCount(0);
+              } else if (data.command === 'audio_onset') {
+                const isSilentNow = actionRef.current === 'muted' || actionRef.current === 'standby';
+                if (!isSilentNow) {
+                  duckedByBargeRef.current = false;
+                  setSpeakerGainSmooth(1.0, 0.025);
+                }
               }
             }
           } catch (err) {}
@@ -404,14 +461,26 @@ function FridayHudApp() {
           if (audioElementsRef.current.has(sid)) return;
           try {
             if (typeof track.setPlayoutDelay === 'function') {
-              track.setPlayoutDelay(0.12);
+              track.setPlayoutDelay(0.08);
             }
           } catch (e) {}
           const audioElement = track.attach();
-          audioElement.volume = 1.0;
           audioElement.autoplay = true;
           audioElement.playsInline = true;
-          audioElement.muted = actionRef.current === 'muted' || actionRef.current === 'standby';
+          let routedWebAudio = false;
+          try {
+            const ctx = ensureAudioPipeline();
+            if (ctx && speakerGainRef.current && track.mediaStreamTrack) {
+              const stream = new MediaStream([track.mediaStreamTrack]);
+              const srcNode = ctx.createMediaStreamSource(stream);
+              srcNode.connect(speakerGainRef.current);
+              speakerSourcesRef.current.set(sid, srcNode);
+              routedWebAudio = true;
+            }
+          } catch (_) {}
+          // Keep muted DOM element attached so Chromium drains WebRTC playout buffer cleanly without double audio
+          audioElement.volume = routedWebAudio ? 0 : 1.0;
+          audioElement.muted = routedWebAudio ? true : (actionRef.current === 'muted' || actionRef.current === 'standby');
           document.body.appendChild(audioElement);
           audioElementsRef.current.set(sid, audioElement);
           audioElement.play().catch(() => {});
@@ -420,6 +489,10 @@ function FridayHudApp() {
         room.on(RoomEvent.TrackUnsubscribed, (track) => {
           if (track.kind === Track.Kind.Audio) {
             const sid = track.sid;
+            if (sid && speakerSourcesRef.current.has(sid)) {
+              try { speakerSourcesRef.current.get(sid).disconnect(); } catch (e) {}
+              speakerSourcesRef.current.delete(sid);
+            }
             if (sid && audioElementsRef.current.has(sid)) {
               const oldEl = audioElementsRef.current.get(sid);
               audioElementsRef.current.delete(sid);
@@ -432,7 +505,35 @@ function FridayHudApp() {
           }
         });
 
+        room.on(RoomEvent.LocalTrackPublished, (pub) => {
+          const track = pub?.track;
+          if (disposed || !track || track.kind !== Track.Kind.Audio || !track.mediaStreamTrack) return;
+          try {
+            const ctx = ensureAudioPipeline();
+            if (!ctx) return;
+            if (micSourceRef.current) {
+              try { micSourceRef.current.disconnect(); } catch (_) {}
+            }
+            const micStream = new MediaStream([track.mediaStreamTrack]);
+            const micSrc = ctx.createMediaStreamSource(micStream);
+            const micAn = ctx.createAnalyser();
+            micAn.fftSize = 256;
+            micSrc.connect(micAn);
+            micSourceRef.current = micSrc;
+            micAnalyserRef.current = micAn;
+          } catch (_) {}
+        });
+
         room.on(RoomEvent.Disconnected, () => {
+          speakerSourcesRef.current.forEach((n) => {
+            try { n.disconnect(); } catch (e) {}
+          });
+          speakerSourcesRef.current.clear();
+          if (micSourceRef.current) {
+            try { micSourceRef.current.disconnect(); } catch (e) {}
+            micSourceRef.current = null;
+          }
+          micAnalyserRef.current = null;
           audioElementsRef.current.forEach((el) => {
             try { el.remove(); } catch (e) {}
           });
@@ -472,8 +573,60 @@ function FridayHudApp() {
     initWebRtcFnRef.current = initLiveKitWebRTC;
     initLiveKitWebRTC();
 
+    // Real-time audio RMS meter (orb speed reactivity) + sub-150ms local post-AEC barge-in cut-in
+    const spkBuf = new Uint8Array(128);
+    const micBuf = new Uint8Array(128);
+    let lastHotSpkMs = 0;
+    const audioMeterId = setInterval(() => {
+      if (disposed) return;
+      const nowMs = performance.now();
+      let spkRms = 0;
+      const spkAn = speakerAnalyserRef.current;
+      if (spkAn) {
+        spkAn.getByteTimeDomainData(spkBuf);
+        let sum = 0;
+        for (let i = 0; i < spkBuf.length; i++) {
+          const v = (spkBuf[i] - 128) / 128;
+          sum += v * v;
+        }
+        spkRms = Math.sqrt(sum / spkBuf.length);
+      }
+      if (spkRms > 0.015) lastHotSpkMs = nowMs;
+      const spkAudible = spkRms > 0.018 || (nowMs - lastHotSpkMs) < 350;
+      const normLvl = spkAudible ? Math.min(1, spkRms * 5.2) : 0;
+      setOrbAudioLevel((prev) => (Math.abs(prev - normLvl) > 0.05 ? normLvl : prev));
+
+      const micAn = micAnalyserRef.current;
+      const isSilent = actionRef.current === 'muted' || actionRef.current === 'standby';
+      const agentBusySpeaking = spkAudible || actionRef.current === 'speaking';
+      if (micAn && !isSilent && agentBusySpeaking && configRef.current?.audioDucking !== false) {
+        micAn.getByteTimeDomainData(micBuf);
+        let mSum = 0;
+        for (let i = 0; i < micBuf.length; i++) {
+          const v = (micBuf[i] - 128) / 128;
+          mSum += v * v;
+        }
+        const micRms = Math.sqrt(mSum / micBuf.length);
+        if (micRms >= 0.048) {
+          if (!bargeStartRef.current) bargeStartRef.current = nowMs;
+          if ((nowMs - bargeStartRef.current) >= 140 && (nowMs - lastBargeSentRef.current) >= 650) {
+            lastBargeSentRef.current = nowMs;
+            bargeStartRef.current = 0;
+            duckedByBargeRef.current = true;
+            setSpeakerGainSmooth(0.0, 0.04);
+            sendUiAction('barge_in');
+          }
+        } else {
+          bargeStartRef.current = 0;
+        }
+      } else {
+        bargeStartRef.current = 0;
+      }
+    }, 35);
+
     return () => {
       disposed = true;
+      clearInterval(audioMeterId);
       if (unsubDisplay) unsubDisplay();
       if (unsubTray) unsubTray();
       if (wsReconnect) clearTimeout(wsReconnect);
@@ -487,6 +640,16 @@ function FridayHudApp() {
       if (roomRef.current) {
         try { roomRef.current.disconnect(); } catch (e) {}
         roomRef.current = null;
+      }
+      speakerSourcesRef.current.forEach((n) => {
+        try { n.disconnect(); } catch (e) {}
+      });
+      speakerSourcesRef.current.clear();
+      if (micSourceRef.current) {
+        try { micSourceRef.current.disconnect(); } catch (e) {}
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        try { audioCtxRef.current.close(); } catch (e) {}
       }
       audioElementsRef.current.forEach((el) => {
         try { el.remove(); } catch (e) {}
@@ -527,8 +690,9 @@ function FridayHudApp() {
       currentAction !== 'speaking' &&
       !isMutedOrStandby);
   const showHeaderLabel = isCardExpanded || showCollapsedText;
-  const requestedOrb = isBooting && !isMutedOrStandby ? 'connecting' : orbState;
+  const requestedOrb = isBooting && !isMutedOrStandby ? 'connecting' : (orbAudioLevel > 0.08 && !isMutedOrStandby ? 'composing' : orbState);
   const safeOrbState = VALID_ORB_STATES.has(requestedOrb) ? requestedOrb : 'breathing';
+  const dynamicOrbSpeed = Number((1 + orbAudioLevel * 0.9).toFixed(2));
 
   useLayoutEffect(() => {
     if (isCardExpanded || renderBody) return;
@@ -562,7 +726,7 @@ function FridayHudApp() {
           <div className="orb-anchor">
             <div className="orb-scaler">
               <OrbErrorBoundary>
-                <ThinkingOrb state={safeOrbState} paused={isMutedOrStandby} size={64} theme="dark" />
+                <ThinkingOrb state={safeOrbState} paused={isMutedOrStandby} size={64} speed={dynamicOrbSpeed} theme="dark" />
               </OrbErrorBoundary>
             </div>
           </div>

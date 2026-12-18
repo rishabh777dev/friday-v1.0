@@ -14,6 +14,11 @@ const TONES = {
   orange: '#FF9A3C',
   peach: '#F2706B',
   ink: '#1C1E24',
+  black: '#1C1E24',
+  grey: '#7E838D',
+  gray: '#7E838D',
+  silver: '#A1A7B3',
+  metallic: '#9BA3B0',
   white: '#FFFFFF',
   cyan: '#1F5FCC',
   gold: '#FFB930',
@@ -122,7 +127,7 @@ function clampLabelPos(rawX, rawTopEdge, rawBottomEdge) {
   return { x, y };
 }
 
-function AnimatedPathItem({ item, shouldStart, cursorRef, setCursorVisible, setCursorColor, onDone }) {
+function AnimatedPathItem({ item, shouldStart, cursorRef, setCursorVisible, setCursorColor, getPaused = () => false, onDone }) {
   const pathRef = useRef(null);
   const headRef = useRef(null);
   const [phase, setPhase] = useState('waiting');
@@ -155,10 +160,21 @@ function AnimatedPathItem({ item, shouldStart, cursorRef, setCursorVisible, setC
     const strokeMs = Math.min(1100, Math.max(400, len * 1.1));
     const headMs = headRef.current ? 210 : 0;
     const startTime = performance.now();
+    let pauseStart = null;
+    let pauseAccum = 0;
     let rafId = null;
 
     const tick = (now) => {
-      const elapsed = now - startTime;
+      if (getPaused()) {
+        if (pauseStart === null) pauseStart = now;
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+      if (pauseStart !== null) {
+        pauseAccum += now - pauseStart;
+        pauseStart = null;
+      }
+      const elapsed = now - startTime - pauseAccum;
       if (elapsed < strokeMs) {
         const p = Math.min(1, elapsed / strokeMs);
         const eased = 1 - Math.pow(1 - p, 2.4);
@@ -465,13 +481,18 @@ function measureClickyScriptExtent(rawCode) {
     maxY = Math.max(maxY, Number(m[2]) + Number(m[4]));
     shapeCount += 1;
   }
-  // Coordinate pairs [x, y] and text(x, y, ...)
-  for (const m of src.matchAll(/\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]/g)) {
-    const px = Number(m[1]);
-    const py = Number(m[2]);
-    if (px <= 1400 && py <= 1000) {
-      maxX = Math.max(maxX, px);
-      maxY = Math.max(maxY, py);
+  // Coordinate pairs [x, y], flat coordinate arrays [x1, y1, x2, y2, ...], and text(x, y, ...)
+  for (const m of src.matchAll(/\[([\d\s.,-]+)\]/g)) {
+    const nums = m[1].match(/-?\d+(?:\.\d+)?/g);
+    if (nums && nums.length >= 2) {
+      for (let idx = 0; idx + 1 < nums.length; idx += 2) {
+        const px = Number(nums[idx]);
+        const py = Number(nums[idx + 1]);
+        if (px >= 0 && px <= 1600 && py >= 0 && py <= 1050) {
+          maxX = Math.max(maxX, px);
+          maxY = Math.max(maxY, py);
+        }
+      }
     }
   }
   for (const m of src.matchAll(/\btext\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/gi)) {
@@ -505,11 +526,11 @@ function computeDynamicBoardSize(rawCode, dockMode, sizeHint) {
   }
 
   // Always expand ClickyDraw virtual canvas enough so shapes never clip off right/bottom edges
-  const calcW = Math.min(Math.max(baseW, maxX > 0 ? Math.ceil(maxX + 36) : baseW), 880);
-  const calcH = Math.min(Math.max(baseH, maxY > 0 ? Math.ceil(maxY + 36) : baseH), 640);
-  const cardMaxPx = isSideDock ? Math.min(500, Math.round(vw * 0.42)) : Math.min(800, Math.round(vw * 0.72));
+  const calcW = Math.min(Math.max(baseW, maxX > 0 ? Math.ceil(maxX + 44) : baseW), 1080);
+  const calcH = Math.min(Math.max(baseH, maxY > 0 ? Math.ceil(maxY + 44) : baseH), 740);
+  const cardMaxPx = isSideDock ? Math.min(540, Math.round(vw * 0.44)) : Math.min(920, Math.round(vw * 0.78));
   const displayW = Math.max(360, Math.min(cardMaxPx, calcW));
-  const maxAllowedH = Math.max(280, vh - 190);
+  const maxAllowedH = Math.max(280, vh - 170);
   const scaleFactor = calcH > maxAllowedH ? maxAllowedH / calcH : 1;
 
   return {
@@ -519,50 +540,169 @@ function computeDynamicBoardSize(rawCode, dockMode, sizeHint) {
   };
 }
 
+// Synchronizes ClickyDraw 'external' pacer to live audio onset + speaking progress, with graceful muted fallback
+function attachExternalSpeechPacer(session, { waitForAudio = true, isAudioActive = () => false, getPaused = () => false, baseWps = 3.8 } = {}) {
+  if (!session || typeof session.spoken !== 'function') {
+    return { notifyAudioOnset: () => {}, pushSpokenWords: () => {}, stop: () => {} };
+  }
+  let started = !waitForAudio || isAudioActive();
+  let wordsSpoken = 0;
+  let stopped = false;
+  let lastTick = performance.now();
+
+  const fallbackTimer = waitForAudio && !started
+    ? setTimeout(() => {
+        if (!stopped && !started) {
+          started = true;
+          lastTick = performance.now();
+        }
+      }, 1600)
+    : null;
+
+  const intervalId = setInterval(() => {
+    if (stopped || !started || getPaused()) {
+      lastTick = performance.now();
+      return;
+    }
+    const now = performance.now();
+    const dt = Math.min(0.25, Math.max(0.02, (now - lastTick) / 1000));
+    lastTick = now;
+    wordsSpoken += baseWps * dt;
+    try {
+      session.spoken(Math.floor(wordsSpoken), session.now ? session.now() : undefined);
+    } catch (_) {}
+  }, 90);
+
+  return {
+    notifyAudioOnset: () => {
+      if (!stopped && !started) {
+        started = true;
+        lastTick = performance.now();
+        try {
+          session.spoken(Math.max(1, Math.floor(wordsSpoken)), session.now ? session.now() : undefined);
+        } catch (_) {}
+      }
+    },
+    pushSpokenWords: (nWords) => {
+      if (!stopped && Number.isFinite(nWords) && nWords > wordsSpoken) {
+        started = true;
+        wordsSpoken = nWords;
+        try {
+          session.spoken(Math.floor(wordsSpoken), session.now ? session.now() : undefined);
+        } catch (_) {}
+      }
+    },
+    stop: () => {
+      stopped = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      clearInterval(intervalId);
+    },
+  };
+}
+
 // Transparent Direct-On-Screen ClickyDraw Renderer (NO dark obscuring card over desktop!)
-function ClickyScriptTransparentLayer({ item, onFallback, cursorRef, setCursorVisible, setCursorColor, getPaused }) {
+function ClickyScriptTransparentLayer({
+  item,
+  onFallback,
+  cursorRef,
+  setCursorVisible,
+  setCursorColor,
+  getPaused,
+  isAudioActive,
+  onRegisterBoardApi,
+}) {
   const hostRef = useRef(null);
   const sessionRef = useRef(null);
+  const pausedRef = useRef(false);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host || !item.code) return;
     host.innerHTML = '';
+    pausedRef.current = Boolean(getPaused?.());
 
     const { maxX, maxY } = measureClickyScriptExtent(item.code);
     const stageW = Math.max(Math.min(1040, Math.max(600, window.innerWidth - 160)), maxX > 0 ? Math.ceil(maxX + 48) : 640);
     const stageH = Math.max(Math.min(680, Math.max(400, window.innerHeight - 120)), maxY > 0 ? Math.ceil(maxY + 48) : 420);
     let verifyTimer = null;
     let detachTracker = null;
+    let pacerHandle = null;
 
     if (window.ClickyDraw && window.ClickyDraw.live) {
       try {
         const prepared = buildClickyProgram(item.code);
-        const paceMode = /\bsay\s*\(/i.test(item.code) ? 'speech' : 'off';
+        const hasSay = /\bsay\s*\(/i.test(item.code);
+        const paceMode = hasSay ? 'speech' : 'off';
         const session = window.ClickyDraw.live(
           { w: stageW, h: stageH, surface: 'sky', code: prepared },
           host,
-          { pace: paceMode, speech: 'estimate', wps: 3.8, maxSpread: 0.65, gap: 0.12, hand: 1, width: stageW }
+          { pace: paceMode, speech: hasSay ? 'external' : 'estimate', wps: 3.8, maxSpread: 0.65, gap: 0.12, hand: 1, width: stageW }
         );
         session.update(prepared, true);
         sessionRef.current = session;
+
+        if (hasSay) {
+          pacerHandle = attachExternalSpeechPacer(session, {
+            waitForAudio: item.waitForAudio !== false,
+            isAudioActive,
+            getPaused: () => pausedRef.current || Boolean(getPaused?.()),
+            baseWps: 3.8,
+          });
+        }
+
         detachTracker = attachClickyPenTracker({
           hostEl: host,
           cursorRef,
           setCursorVisible,
           setCursorColor,
           penColor: '#FF9A3C',
-          getPaused,
+          getPaused: () => pausedRef.current || Boolean(getPaused?.()),
+        });
+
+        onRegisterBoardApi?.(item.id, {
+          pause: () => {
+            pausedRef.current = true;
+            try { session.pause?.(); } catch (e) {}
+            host.querySelectorAll('path, text').forEach((n) => {
+              if (n.style.animation) n.style.animationPlayState = 'paused';
+            });
+          },
+          resume: () => {
+            pausedRef.current = false;
+            try { session.resume?.(); } catch (e) {}
+            host.querySelectorAll('path, text').forEach((n) => {
+              if (n.style.animation) n.style.animationPlayState = 'running';
+            });
+          },
+          notifyAudioOnset: () => pacerHandle?.notifyAudioOnset?.(),
+          pushSpokenWords: (n) => pacerHandle?.pushSpokenWords?.(n),
+          applyEdit: (editCode, opPayload) => {
+            try {
+              if (opPayload && session.edit) {
+                session.edit(opPayload);
+              } else if (editCode && session.continueTurn) {
+                try { session.finishNow?.(); } catch (_) {}
+                const prepFrag = buildClickyFragment(editCode);
+                const info = session.continueTurn();
+                session.update(`${info.kept}\n__turn(${info.turn}, ${info.keep});\n${prepFrag}`, true);
+              }
+            } catch (e) {
+              console.warn('[ClickyScriptTransparentLayer] Live edit notice:', e);
+            }
+          },
         });
 
         verifyTimer = setTimeout(() => {
           const hasInk = host.querySelector('#main path, #main circle, #main ellipse, #main rect, #under path, #words text');
           const hasErrors = Array.isArray(session?.report?.errors) && session.report.errors.length > 0;
-          if (!hasInk && (hasErrors || !/\bsay\s*\(/i.test(item.code))) {
-            console.warn('[ClickyScriptTransparentLayer] 0 marks rendered; errors:', session.report?.errors);
+          if (hasErrors) {
+            console.warn('[ClickyScriptTransparentLayer] Script errors:', session.report.errors);
+          }
+          if (!hasInk && (hasErrors || !hasSay)) {
+            console.warn('[ClickyScriptTransparentLayer] 0 marks rendered; falling back.');
             if (onFallback) onFallback(item);
           }
-        }, 280);
+        }, 320);
       } catch (err) {
         console.error('[ClickyScriptTransparentLayer] Render error:', err);
         if (onFallback) onFallback(item);
@@ -571,6 +711,8 @@ function ClickyScriptTransparentLayer({ item, onFallback, cursorRef, setCursorVi
 
     return () => {
       if (verifyTimer) clearTimeout(verifyTimer);
+      onRegisterBoardApi?.(item.id, null);
+      if (pacerHandle) pacerHandle.stop();
       if (detachTracker) detachTracker();
       if (sessionRef.current && sessionRef.current.stop) {
         try {
@@ -578,7 +720,7 @@ function ClickyScriptTransparentLayer({ item, onFallback, cursorRef, setCursorVi
         } catch (e) {}
       }
     };
-  }, [item.code]);
+  }, [item.id, item.code]);
 
   return (
     <div className={`overlay-item clicky-screen-sketch-transparent ${item.fading ? 'fading' : ''}`}>
@@ -596,6 +738,7 @@ function TeacherPaperBoard({
   cursorRef,
   setCursorVisible,
   setCursorColor,
+  isAudioActive,
   onRegisterBoardApi,
 }) {
   const stageRef = useRef(null);
@@ -618,16 +761,26 @@ function TeacherPaperBoard({
 
     let detachTracker = null;
     let verifyBoardTimer = null;
+    let pacerHandle = null;
     if (window.ClickyDraw && window.ClickyDraw.live) {
       try {
         const prepared = buildClickyProgram(item.code);
+        const hasSay = /\bsay\s*\(/i.test(item.code);
         const session = window.ClickyDraw.live(
           { w: boardW, h: boardH, surface: 'card', code: prepared },
           host,
-          { pace: 'speech', speech: 'estimate', wps: 3.8, maxSpread: 0.65, gap: 0.12, hand: 1, width: boardW }
+          { pace: hasSay ? 'speech' : 'off', speech: hasSay ? 'external' : 'estimate', wps: 3.8, maxSpread: 0.65, gap: 0.12, hand: 1, width: boardW }
         );
         session.update(prepared, true);
         sessionRef.current = session;
+        if (hasSay) {
+          pacerHandle = attachExternalSpeechPacer(session, {
+            waitForAudio: item.waitForAudio !== false,
+            isAudioActive,
+            getPaused: () => pausedRef.current,
+            baseWps: 3.8,
+          });
+        }
         verifyBoardTimer = setTimeout(() => {
           const errs = session?.report?.errors;
           if (Array.isArray(errs) && errs.length > 0) {
@@ -669,6 +822,8 @@ function TeacherPaperBoard({
               if (n.style.animation) n.style.animationPlayState = 'running';
             });
           },
+          notifyAudioOnset: () => pacerHandle?.notifyAudioOnset?.(),
+          pushSpokenWords: (n) => pacerHandle?.pushSpokenWords?.(n),
           applyEdit: (editCode, opPayload) => {
             try {
               if (opPayload && session.edit) {
@@ -692,6 +847,7 @@ function TeacherPaperBoard({
     return () => {
       if (verifyBoardTimer) clearTimeout(verifyBoardTimer);
       onRegisterBoardApi?.(item.id, null);
+      if (pacerHandle) pacerHandle.stop();
       if (detachTracker) detachTracker();
       if (sessionRef.current && sessionRef.current.stop) {
         try { sessionRef.current.stop(); } catch (e) {}
@@ -819,6 +975,7 @@ export function ScreenOverlayCanvas() {
   const pinnedIdsRef = useRef(new Set());
   const boardApisRef = useRef(new Map());
   const globalPausedRef = useRef(false);
+  const audioActiveRef = useRef(false);
   const displayInfoRef = useRef({ boundsX: 0, boundsY: 0, scaleFactor: window.devicePixelRatio || 1 });
 
   useEffect(() => {
@@ -911,6 +1068,14 @@ export function ScreenOverlayCanvas() {
               handleDrawEvent(data);
             } else if (data.type === 'overlay_clear') {
               clearAllDrawings();
+            } else if (data.type === 'state') {
+              const st = String(data.state || '').toLowerCase();
+              if (st === 'speaking') {
+                audioActiveRef.current = true;
+                boardApisRef.current.forEach((api) => api?.notifyAudioOnset?.());
+              } else if (st === 'breathing' || st === 'muted' || st === 'standby') {
+                audioActiveRef.current = false;
+              }
             } else if (data.type === 'command') {
               if (data.command === 'clear_screen' || data.command === 'overlay_clear') {
                 clearAllDrawings();
@@ -920,6 +1085,14 @@ export function ScreenOverlayCanvas() {
               } else if (data.command === 'board_resume') {
                 globalPausedRef.current = false;
                 boardApisRef.current.forEach((api) => api?.resume?.());
+              } else if (data.command === 'audio_onset') {
+                audioActiveRef.current = true;
+                boardApisRef.current.forEach((api) => api?.notifyAudioOnset?.());
+              } else if (data.command === 'audio_idle') {
+                audioActiveRef.current = false;
+              } else if (data.command === 'spoken_words' && typeof data.words === 'number') {
+                audioActiveRef.current = true;
+                boardApisRef.current.forEach((api) => api?.pushSpokenWords?.(data.words));
               }
             }
           } catch (e) {
@@ -1088,6 +1261,15 @@ export function ScreenOverlayCanvas() {
       caption: 'bubble',
       tooltip: 'bubble',
       whiteboard: 'teach',
+      board: 'teach',
+      plain_board: 'teach',
+      grid_board: 'teach',
+      lined_board: 'teach',
+      transparent_board: 'teach',
+      blackboard: 'teach',
+      chart: 'teach',
+      flowchart: 'teach',
+      graph: 'teach',
       diagram: 'sketch',
       draw: 'sketch',
       explain: 'teach',
@@ -1114,12 +1296,21 @@ export function ScreenOverlayCanvas() {
         data.annotations.forEach((ann) => handleDrawEvent(ann));
       }
       if (code) {
-        const bStyle = String(data.board || 'grid').toLowerCase().trim();
+        let inferredBoard = data.board;
+        if (!inferredBoard) {
+          if (actIn === 'plain_board') inferredBoard = 'plain';
+          else if (actIn === 'grid_board') inferredBoard = 'grid';
+          else if (actIn === 'lined_board') inferredBoard = 'lined';
+          else if (actIn === 'transparent_board') inferredBoard = 'transparent';
+          else inferredBoard = 'grid';
+        }
+        const bStyle = String(inferredBoard).toLowerCase().trim();
         if (bStyle === 'transparent' || bStyle === 'sky' || bStyle === 'overlay' || bStyle === 'none') {
           addItem({
             type: 'clicky_transparent',
             code,
             replaceBoards: true,
+            waitForAudio: data.wait_for_audio !== false,
             duration: Math.max(duration, 24.0),
           });
           return;
@@ -1131,6 +1322,7 @@ export function ScreenOverlayCanvas() {
           dock: data.dock || (Array.isArray(data.annotations) && data.annotations.length > 0 ? 'right' : 'center'),
           size: data.size || 'auto',
           code,
+          waitForAudio: data.wait_for_audio !== false,
           chips: Array.isArray(data.chips) ? data.chips : [],
           pinned: Boolean(data.pinned),
           duration: Math.max(duration, 45.0),
@@ -1179,7 +1371,9 @@ export function ScreenOverlayCanvas() {
         addItem({
           type: 'clicky_transparent',
           code,
-          duration: Math.max(duration, 18.0),
+          replaceBoards: true,
+          waitForAudio: data.wait_for_audio !== false,
+          duration: Math.max(duration, 20.0),
         });
         return;
       }
@@ -1601,6 +1795,7 @@ export function ScreenOverlayCanvas() {
               cursorRef={cursorRef}
               setCursorVisible={setCursorVisible}
               setCursorColor={setCursorColor}
+              getPaused={() => globalPausedRef.current}
               onDone={handlePathDone}
             />
           );
@@ -1632,6 +1827,7 @@ export function ScreenOverlayCanvas() {
               cursorRef={cursorRef}
               setCursorVisible={setCursorVisible}
               setCursorColor={setCursorColor}
+              isAudioActive={() => audioActiveRef.current}
               onRegisterBoardApi={(bid, api) => {
                 if (api) boardApisRef.current.set(bid, api);
                 else boardApisRef.current.delete(bid);
@@ -1666,6 +1862,11 @@ export function ScreenOverlayCanvas() {
               setCursorVisible={setCursorVisible}
               setCursorColor={setCursorColor}
               getPaused={() => globalPausedRef.current}
+              isAudioActive={() => audioActiveRef.current}
+              onRegisterBoardApi={(bid, api) => {
+                if (api) boardApisRef.current.set(bid, api);
+                else boardApisRef.current.delete(bid);
+              }}
             />
           );
         }
