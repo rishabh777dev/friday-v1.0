@@ -14,17 +14,61 @@ _BROWSER_EXES = {
 }
 
 
+_PWA_APP_TITLES = (
+    "chatgpt",
+    "whatsapp",
+    "spotify",
+    "discord",
+    "claude",
+    "gemini",
+    "notion",
+    "perplexity",
+    "openbot",
+    "friday",
+    "copilot",
+)
+_TABBED_BROWSER_MARKERS = (
+    "microsoft edge",
+    "google chrome",
+    "mozilla firefox",
+    "opera",
+    "brave",
+    "vivaldi",
+    "comet",
+    "new tab",
+)
+
+
+def _is_pwa_app_window(title: str, prefer_title: str = "") -> bool:
+    """Returns True for standalone single-site PWAs (e.g. ChatGPT/WhatsApp) unless explicitly targeted."""
+    t_clean = (title or "").strip().lower().replace("\u200b", "")
+    if not t_clean:
+        return False
+    pt = (prefer_title or "").strip().lower().replace("\u200b", "")
+    if pt and pt in t_clean:
+        return False
+    if any(marker in t_clean for marker in _TABBED_BROWSER_MARKERS):
+        return False
+    return any(t_clean == pwa or t_clean.startswith(pwa + " ") or t_clean.startswith(pwa + " -") for pwa in _PWA_APP_TITLES)
+
+
 def _focus_open_browser(prefer_title: str = "") -> Optional[Dict[str, Any]]:
-    """Focuses the active browser or an already-open browser window (Opera/Chrome/Edge/Brave/Firefox)."""
+    """Focuses an active or open tabbed browser window, skipping standalone PWAs (like ChatGPT)."""
     from skills.system_control.window_manager import get_active_window, list_open_windows, unlock_and_set_foreground
 
     active = get_active_window()
     if active.get("hwnd") and active.get("exe", "").lower() in _BROWSER_EXES:
-        if not prefer_title or prefer_title.lower() in active.get("title", "").lower():
-            return active
+        active_title = active.get("title", "")
+        if not _is_pwa_app_window(active_title, prefer_title):
+            if not prefer_title or prefer_title.lower() in active_title.lower():
+                return active
 
     windows = list_open_windows(include_minimized=True)
-    browser_wins = [w for w in windows if w.get("exe", "").lower() in _BROWSER_EXES]
+    browser_wins = [
+        w for w in windows
+        if w.get("exe", "").lower() in _BROWSER_EXES
+        and not _is_pwa_app_window(w.get("title", ""), prefer_title)
+    ]
     if not browser_wins:
         return None
 
@@ -32,6 +76,16 @@ def _focus_open_browser(prefer_title: str = "") -> Optional[Dict[str, Any]]:
     if prefer_title:
         pt = prefer_title.lower()
         chosen = next((w for w in browser_wins if pt in w.get("title", "").lower()), None)
+    if not chosen:
+        # Prefer non-minimized windows carrying a standard tabbed browser suffix.
+        chosen = next(
+            (
+                w for w in browser_wins
+                if w.get("state") != "minimized"
+                and any(m in (w.get("title", "").lower().replace("\u200b", "")) for m in _TABBED_BROWSER_MARKERS)
+            ),
+            None,
+        )
     if not chosen:
         chosen = next((w for w in browser_wins if w.get("state") != "minimized"), browser_wins[0])
 

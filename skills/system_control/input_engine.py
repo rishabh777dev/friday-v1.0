@@ -121,17 +121,68 @@ def _get_visible_window_rect(hwnd: int) -> Tuple[int, int, int, int]:
     return win32gui.GetWindowRect(hwnd)
 
 
+_IGNORED_OVERLAY_EXES = {
+    "wispr flow.exe",
+    "wisprflow.exe",
+    "friday.exe",
+    "mspcmanager.exe",
+}
+_IGNORED_OVERLAY_TITLES = {
+    "friday dynamic island",
+    "friday screen overlay",
+    "toolbarhiddenwindow",
+    "program manager",
+    "default ime",
+    "msctfime ui",
+    "windows input experience",
+    "system tray overflow window.",
+}
+
+
+def _is_ignored_overlay_window(hwnd: int, title: str = "") -> bool:
+    """Returns True for floating HUD pills, dictation status widgets, or invisible shell windows."""
+    if not hwnd:
+        return True
+    t_low = (title or "").strip().lower()
+    if any(ig in t_low for ig in _IGNORED_OVERLAY_TITLES):
+        return True
+    try:
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if ex_style & win32con.WS_EX_TOOLWINDOW:
+            return True
+    except Exception:
+        pass
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if pid:
+            import psutil
+            exe_name = psutil.Process(pid).name().strip().lower()
+            if exe_name in _IGNORED_OVERLAY_EXES:
+                return True
+    except Exception:
+        pass
+    try:
+        l, tp, r, b = _get_visible_window_rect(hwnd)
+        if (r - l) <= 220 and (b - tp) <= 95:
+            return True
+        if t_low in ("status", "overlay", "hud") and (b - tp) <= 130:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def ensure_user_window_focus() -> int:
     """Ensures keyboard focus is not stranded on Friday's own overlay/HUD before typing or hotkeys."""
     try:
         hwnd = win32gui.GetForegroundWindow()
-        title = (win32gui.GetWindowText(hwnd) or "").strip().lower() if hwnd else ""
-        if hwnd and "friday dynamic island" not in title and title != "program manager":
+        title = (win32gui.GetWindowText(hwnd) or "").strip() if hwnd else ""
+        if hwnd and not _is_ignored_overlay_window(hwnd, title):
             return hwnd
         from .window_manager import list_open_windows, unlock_and_set_foreground
         for w in list_open_windows(include_minimized=False):
-            t_low = (w.get("title") or "").strip().lower()
-            if t_low and "friday dynamic island" not in t_low:
+            t_raw = (w.get("title") or "").strip()
+            if t_raw and not _is_ignored_overlay_window(w["hwnd"], t_raw):
                 if unlock_and_set_foreground(w["hwnd"]):
                     time.sleep(0.04)
                     return w["hwnd"]
@@ -201,16 +252,16 @@ VK_MAP = {
 }
 
 def get_active_window_details() -> dict:
-    """Returns title, handle, and visible physical bounds of the top user window, skipping Friday HUD."""
+    """Returns title, handle, and visible physical bounds of the top user window, skipping floating HUDs/pills."""
     try:
         hwnd = win32gui.GetForegroundWindow()
         title = win32gui.GetWindowText(hwnd) if hwnd else ""
-        if not hwnd or "friday dynamic island" in (title or "").lower():
+        if not hwnd or _is_ignored_overlay_window(hwnd, title):
             found = []
             def _enum_cb(h, _):
                 if win32gui.IsWindowVisible(h) and not win32gui.IsIconic(h) and not _is_window_cloaked(h):
-                    t = win32gui.GetWindowText(h) or ""
-                    if t.strip() and "friday dynamic island" not in t.lower() and t != "Program Manager":
+                    t = (win32gui.GetWindowText(h) or "").strip()
+                    if t and not _is_ignored_overlay_window(h, t):
                         l, tp, r, b = _get_visible_window_rect(h)
                         if (r - l) > 150 and (b - tp) > 100:
                             found.append((h, t))
@@ -222,6 +273,8 @@ def get_active_window_details() -> dict:
                 pass
             if found:
                 hwnd, title = found[0]
+            else:
+                hwnd, title = 0, "Desktop"
 
         if not hwnd:
             sw, sh = _get_primary_screen_size()
@@ -242,31 +295,69 @@ def get_active_window_details() -> dict:
         sw, sh = _get_primary_screen_size()
         return {"title": "Desktop", "hwnd": 0, "pid": 0, "rect": (0, 0, sw, sh), "width": sw, "height": sh}
 
+_human_takeover_flag = False
+
+
+def reset_human_takeover() -> None:
+    """Clears the human mouse/Escape takeover state before a new autonomous sequence."""
+    global _human_takeover_flag
+    _human_takeover_flag = False
+
+
+def did_human_take_over() -> bool:
+    """Returns True if the human user moved the mouse abruptly or pressed Escape during glide/drag."""
+    return bool(_human_takeover_flag)
+
+
+def _check_takeover_deviation(expected_x: int, expected_y: int, tolerance: int = 48) -> bool:
+    global _human_takeover_flag
+    try:
+        if win32api.GetAsyncKeyState(0x1B) & 0x8000:
+            _human_takeover_flag = True
+            return True
+        cx, cy = win32api.GetCursorPos()
+        if abs(cx - expected_x) > tolerance or abs(cy - expected_y) > tolerance:
+            _human_takeover_flag = True
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def glide_mouse_to(target_x: int, target_y: int, duration_ms: int = 500) -> str:
     """
-    Smoothly glides the mouse cursor to (target_x, target_y) using cubic-bezier ease-in-out easing.
-    Provides physical human-grade cursor presence (HeyClicky glide design).
+    Smoothly glides the mouse cursor to (target_x, target_y) using cubic-bezier ease-in-out easing,
+    yielding immediately if the user moves the physical mouse away or presses Escape.
     """
+    global _human_takeover_flag
+    _human_takeover_flag = False
     try:
         start_x, start_y = win32api.GetCursorPos()
-        steps = max(15, int(duration_ms / 20))
+        if ((target_x - start_x) ** 2 + (target_y - start_y) ** 2) ** 0.5 < 3.0:
+            win32api.SetCursorPos((int(target_x), int(target_y)))
+            return f"Moved to ({target_x}, {target_y})"
+        steps = max(12, int(duration_ms / 18))
         delay = (duration_ms / 1000.0) / steps
 
         def ease_in_out(t: float) -> float:
             return 3 * (1 - t) * t * t + t * t * t if t < 0.5 else 1 - pow(-2 * t + 2, 3) / 2
 
+        last_set = (start_x, start_y)
         for i in range(1, steps + 1):
+            if _check_takeover_deviation(last_set[0], last_set[1], tolerance=52):
+                return f"ABORTED_HUMAN_TAKEOVER at step {i}/{steps}"
             t = i / steps
             e = ease_in_out(t)
             curr_x = int(start_x + (target_x - start_x) * e)
             curr_y = int(start_y + (target_y - start_y) * e)
             win32api.SetCursorPos((curr_x, curr_y))
+            last_set = (curr_x, curr_y)
             time.sleep(delay)
 
-        win32api.SetCursorPos((target_x, target_y))
+        win32api.SetCursorPos((int(target_x), int(target_y)))
         return f"Glided smoothly to ({target_x}, {target_y}) in {duration_ms}ms"
     except Exception as e:
-        win32api.SetCursorPos((target_x, target_y))
+        win32api.SetCursorPos((int(target_x), int(target_y)))
         return f"Fallback moved to ({target_x}, {target_y}): {e}"
 
 def click_screen_point(x: int, y: int, double_click: bool = False, right_click: bool = False, smooth: bool = True) -> str:
@@ -458,3 +549,73 @@ def find_child_control_by_name(window_hwnd: int, target_text: str) -> Optional[T
     except Exception as e:
         log.warning(f"UIA enumeration error: {e}")
     return None
+
+
+def hover_screen_point(x: int, y: int, wait_s: float = 0.35, duration_ms: int = 260) -> str:
+    """Smoothly hovers cursor at (x, y) to reveal UI tooltips or submenus without clicking."""
+    with _INPUT_LOCK:
+        res = glide_mouse_to(int(x), int(y), duration_ms=duration_ms)
+        if "ABORTED_HUMAN_TAKEOVER" in res:
+            return res
+        time.sleep(max(0.05, min(2.0, float(wait_s))))
+        return f"Hovered at ({x}, {y}), Sir."
+
+
+def drag_screen_points(
+    from_x: int,
+    from_y: int,
+    to_x: int,
+    to_y: int,
+    double_click_start: bool = False,
+    duration_ms: int = 380,
+) -> str:
+    """
+    Skydive-style left-button mouse drag from (from_x, from_y) to (to_x, to_y) for text highlighting,
+    sliders, or drag-and-drop. Aborts cleanly if human moves mouse >56px off path or presses Escape.
+    """
+    global _human_takeover_flag
+    _human_takeover_flag = False
+    with _INPUT_LOCK:
+        try:
+            x1, y1, x2, y2 = int(from_x), int(from_y), int(to_x), int(to_y)
+            glide_res = glide_mouse_to(x1, y1, duration_ms=190)
+            if "ABORTED_HUMAN_TAKEOVER" in glide_res:
+                return "Drag aborted due to human mouse takeover."
+
+            if double_click_start:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                time.sleep(0.03)
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.05)
+
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            time.sleep(0.04)
+
+            dx = x2 - x1
+            dy = y2 - y1
+            steps = max(14, min(36, int(max(120, duration_ms) / 14)))
+            step_sleep = max(0.006, (duration_ms / 1000.0) / steps)
+            last_set = (x1, y1)
+            try:
+                for i in range(1, steps + 1):
+                    if _check_takeover_deviation(last_set[0], last_set[1], tolerance=56):
+                        return "Drag aborted safely due to human mouse/Escape takeover."
+                    t = i / steps
+                    ease = 3 * t * t - 2 * t * t * t
+                    nx = int(round(x1 + dx * ease))
+                    ny = int(round(y1 + dy * ease))
+                    win32api.SetCursorPos((nx, ny))
+                    last_set = (nx, ny)
+                    time.sleep(step_sleep)
+                win32api.SetCursorPos((x2, y2))
+                time.sleep(0.05)
+            finally:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+
+            return f"Dragged smoothly from ({x1}, {y1}) to ({x2}, {y2}), Sir."
+        except Exception as e:
+            try:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            except Exception:
+                pass
+            return f"Failed to drag screen points: {e}"

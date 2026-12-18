@@ -89,7 +89,37 @@ def get_active_window() -> Dict[str, Any]:
                 exe = psutil.Process(pid.value).name()
         except Exception:
             pass
-            
+
+        ex_style = 0
+        try:
+            ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        except Exception:
+            pass
+        if (
+            exe.strip().lower() in {"wispr flow.exe", "wisprflow.exe", "friday.exe", "mspcmanager.exe"}
+            or "friday dynamic island" in title.lower()
+            or "friday screen overlay" in title.lower()
+            or "toolbarhiddenwindow" in title.lower()
+            or ((ex_style & 0x00000080) and title.lower() in ("status", "", "overlay"))
+        ):
+            for w in list_open_windows(include_minimized=False):
+                w_exe = (w.get("exe") or "").strip().lower()
+                w_title = (w.get("title") or "").strip().lower()
+                if (
+                    w_exe not in {"wispr flow.exe", "wisprflow.exe", "friday.exe", "mspcmanager.exe"}
+                    and "friday dynamic island" not in w_title
+                    and "friday screen overlay" not in w_title
+                    and "toolbarhiddenwindow" not in w_title
+                ):
+                    return {
+                        "hwnd": w["hwnd"],
+                        "title": w["title"],
+                        "pid": w["pid"],
+                        "exe": w["exe"],
+                        "state": "focused",
+                    }
+            return {"hwnd": 0, "title": "Desktop", "pid": 0, "exe": "", "state": "desktop"}
+
         return {
             "hwnd": hwnd,
             "title": title or exe or "Untitled Window",
@@ -112,7 +142,7 @@ def list_open_windows(include_minimized: bool = True) -> List[Dict[str, Any]]:
 
     ignore_titles = {
         "Program Manager", "Default IME", "MSCTFIME UI", "Windows Input Experience",
-        "GDI+ Window", "Battery Meter", "System tray overflow window."
+        "GDI+ Window", "Battery Meter", "System tray overflow window.", "ToolBarHiddenWindow"
     }
 
     def enum_handler(hwnd, _):
@@ -153,6 +183,9 @@ def list_open_windows(include_minimized: bool = True) -> List[Dict[str, Any]]:
                 exe = psutil.Process(pid.value).name()
         except Exception:
             pass
+
+        if exe.strip().lower() in {"wispr flow.exe", "wisprflow.exe", "friday.exe", "mspcmanager.exe"} or "friday dynamic island" in title.lower() or "friday screen overlay" in title.lower() or "toolbarhiddenwindow" in title.lower():
+            return True
 
         state = "focused" if hwnd == active_hwnd else ("minimized" if is_minimized else "visible")
 

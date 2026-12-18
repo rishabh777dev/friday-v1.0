@@ -124,11 +124,15 @@ def find_best_app_match(query: str) -> Optional[Tuple[str, str]]:
     q = "".join(c for c in query.lower() if c.isalnum() or c.isspace()).strip()
     if not q:
         return None
+    q_compact = q.replace(" ", "")
 
-    # 1. Exact Name Match
+    # 1. Exact or Spaceless Exact Match (e.g. "open bot" == "openbot")
     with _CACHE_LOCK:
         if q in _APP_CACHE:
             return _APP_CACHE[q]
+        for clean_name, pair in _APP_CACHE.items():
+            if clean_name.replace(" ", "") == q_compact:
+                return pair
 
         # 2. Word Token Match (exact word boundaries, require 2+ char query)
         if len(q) >= 2:
@@ -143,13 +147,12 @@ def find_best_app_match(query: str) -> Optional[Tuple[str, str]]:
                 token_candidates.sort(key=lambda x: x[0])
                 return (token_candidates[0][1], token_candidates[0][2])
 
-        # 3. Prefix / Substring Match (prefer shortest matching name)
-        if len(q) >= 3:
+        # 3. Prefix / Substring Match (normal + spaceless, prefer shortest matching name)
+        if len(q_compact) >= 3:
             candidates = []
             for clean_name, (orig_name, launch_target) in _APP_CACHE.items():
-                if q == clean_name:
-                    return (orig_name, launch_target)
-                elif q in clean_name or clean_name in q:
+                c_compact = clean_name.replace(" ", "")
+                if q in clean_name or clean_name in q or q_compact in c_compact or c_compact in q_compact:
                     candidates.append((len(clean_name), orig_name, launch_target))
 
             if candidates:
@@ -157,6 +160,24 @@ def find_best_app_match(query: str) -> Optional[Tuple[str, str]]:
                 return (candidates[0][1], candidates[0][2])
 
     return None
+
+
+def _spawn_detached(cmd: list[str]) -> bool:
+    """Launches a desktop app detached from FRIDAY's console/stdio so child logs never bleed into FRIDAY."""
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        subprocess.Popen(
+            cmd,
+            creationflags=detached,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
 
 def launch_application_dynamically(query: str) -> Tuple[bool, str]:
     """
@@ -166,13 +187,18 @@ def launch_application_dynamically(query: str) -> Tuple[bool, str]:
     if match:
         orig_name, launch_target = match
         try:
+            if launch_target.lower().endswith(".exe") and os.path.exists(launch_target):
+                if _spawn_detached([launch_target]):
+                    return True, f"Opened and focused: {orig_name}"
+            elif _spawn_detached(["explorer.exe", launch_target]):
+                return True, f"Opened and focused: {orig_name}"
+
             if launch_target.startswith("shell:AppsFolder\\"):
-                # Use explorer.exe shell:AppsFolder\... or os.startfile
                 os.startfile(launch_target)
             else:
                 win32api.ShellExecute(0, "open", launch_target, None, None, win32con.SW_SHOWNORMAL)
             return True, f"Opened and focused: {orig_name}"
-        except Exception as e:
+        except Exception:
             try:
                 os.startfile(launch_target)
                 return True, f"Opened: {orig_name}"
@@ -183,6 +209,8 @@ def launch_application_dynamically(query: str) -> Tuple[bool, str]:
     import shutil
     exe_path = shutil.which(query.strip())
     if exe_path:
+        if _spawn_detached([exe_path]):
+            return True, f"Launched: {query}"
         try:
             win32api.ShellExecute(0, "open", exe_path, None, None, win32con.SW_SHOWNORMAL)
             return True, f"Launched: {query}"

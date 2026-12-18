@@ -3,15 +3,19 @@ import os
 import smtplib
 import asyncio
 import urllib.parse
+import warnings
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
 from livekit.agents import function_tool, RunContext
 import requests
 try:
-    from duckduckgo_search import DDGS
+    from ddgs import DDGS
 except ImportError:
-    DDGS = None
+    try:
+        from duckduckgo_search import DDGS
+    except ImportError:
+        DDGS = None
 try:
     from langchain_community.tools import DuckDuckGoSearchRun
 except ImportError:
@@ -48,8 +52,10 @@ async def search_web(
     """
     def _search():
         if DDGS is not None:
-            with DDGS() as ddgs:
-                hits = list(ddgs.text(query, max_results=4))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                with DDGS() as ddgs:
+                    hits = list(ddgs.text(query, max_results=4))
             if hits:
                 return "\n".join(f"- {h.get('title', '')}: {h.get('body', '')} ({h.get('href', '')})" for h in hits)
         if DuckDuckGoSearchRun is not None:

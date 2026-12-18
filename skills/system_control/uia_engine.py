@@ -52,6 +52,16 @@ else:
     INTERACTIVE_CONTROL_TYPES = set()
     PRIORITY_CONTROL_TYPES = set()
 
+# Browser processes where deep DOM traversal stalls COM; cap UIA depth/timeout & skip top chrome.
+_UIA_BROWSER_EXES = frozenset({
+    "chrome.exe", "msedge.exe", "opera.exe", "brave.exe",
+    "firefox.exe", "vivaldi.exe", "arc.exe", "comet.exe",
+})
+_UIA_CHROME_KEYWORDS = (
+    "tab", "address", "url", "omnibox", "bookmark", "reload",
+    "refresh", "back", "forward", "new tab", "close tab",
+)
+
 # Common semantic aliases
 COMMON_BUTTON_ALIASES = {
     "close": ["close", "close button", "dismiss"],
@@ -175,6 +185,18 @@ def find_interactive_element(
     if not query_clean:
         return None
 
+    is_browser = False
+    try:
+        from skills.system_control.window_manager import get_active_window
+        active_exe = str((get_active_window() or {}).get("exe") or "").lower()
+        is_browser = active_exe in _UIA_BROWSER_EXES
+    except Exception:
+        pass
+
+    effective_timeout = min(timeout, 0.22) if is_browser else timeout
+    max_depth = 12 if is_browser else 22
+    allow_chrome = any(k in query_clean for k in _UIA_CHROME_KEYWORDS)
+
     # Strip common fluff words ("the", "this", "button", "icon")
     search_terms = [query_clean]
     cleaned_query = (
@@ -208,9 +230,13 @@ def find_interactive_element(
             except Exception:
                 root_rect = None
 
+            chrome_cutoff_y: Optional[int] = None
+            if is_browser and not allow_chrome and root_rect and root_rect.height() > 360:
+                chrome_cutoff_y = int(root_rect.top) + 135
+
             def walker(control: Any, depth: int = 0) -> bool:
                 nonlocal best_control, best_score
-                if depth > 22 or (time.perf_counter() - t0) > timeout:
+                if depth > max_depth or (time.perf_counter() - t0) > effective_timeout:
                     return False
 
                 try:
@@ -227,6 +253,8 @@ def find_interactive_element(
                         if rect and rect.width() > 2 and rect.height() > 2:
                             cx = rect.left + rect.width() // 2
                             cy = rect.top + rect.height() // 2
+                            if chrome_cutoff_y is not None and cy < chrome_cutoff_y:
+                                return False
                             if root_rect and root_rect.width() > 0:
                                 on_screen = (
                                     cx >= root_rect.left + 2
